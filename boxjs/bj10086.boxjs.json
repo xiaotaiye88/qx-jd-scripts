@@ -11,8 +11,8 @@
       "desc": "签到赢好礼自动签到；网龄成长计划检测与自动领取。凭证由 rewrite 钩子自动抓取，无需手动填写。",
       "icon": "https://raw.githubusercontent.com/Orz-3/mini/master/Color/10086.png",
       "repo": "https://github.com/xiaotaiye88/qx-jd-scripts",
-      "script": "https://raw.githubusercontent.com/xiaotaiye88/qx-jd-scripts/master/bj10086.js",
-      "keys": ["bj10086_ntfy"],
+      "script": "https://raw.githubusercontent.com/xiaotaiye88/qx-jd-scripts/master/bj10086.js?v=v20261208",
+      "keys": ["bj10086_ntfy", "bj10086_claim_monthly", "bj10086_claim_flip"],
       "settings": [
         {
           "id": "bj10086_ntfy",
@@ -20,6 +20,20 @@
           "desc": "形如 https://ntfy.sh/你的主题，用于自动领取网龄流量包时读取验证码短信。⚠️ 主题名即密码，不要使用公开主题；留空则只检测+提醒，不自动领取。",
           "type": "text",
           "val": ""
+        },
+        {
+          "id": "bj10086_claim_monthly",
+          "name": "自动领取连续月签奖励",
+          "desc": "检测到连续月签达标且未领取的流量/权益时自动领取（默认关闭，仅推送提醒）。",
+          "type": "boolean",
+          "val": false
+        },
+        {
+          "id": "bj10086_claim_flip",
+          "name": "自动参与签到翻牌",
+          "desc": "检测到当前有签到翻牌次数时自动翻牌抽奖（默认关闭，仅推送提醒）。",
+          "type": "boolean",
+          "val": false
         }
       ]
     }

@@ -32,6 +32,9 @@ const CONF = {
   ua: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 ' +
       '(KHTML, like Gecko) Mobile/15E148/wkwebview leadeon/12.5.4/CMCCIT',
 
+  claimMonthly: false, // 是否自动领取连续月签奖励 (BoxJS 键 bj10086_claim_monthly)
+  claimFlip: false,    // 有签到翻牌机会时是否自动翻牌 (BoxJS 键 bj10086_claim_flip)
+
   wl: {
     enabled: true,                    // 网龄自动领取(实验)总开关; false 则仅检测+提醒
     productCode: '130000006837',      // 网龄成长计划1GB流量月包券 SKU(2026-09 抓包值)
@@ -61,6 +64,13 @@ const COC_PUB_E = 65537;
 const COC_EN_VERSION = '1486234121417629696';
 const COC_AURORA_V = '2';
 
+// 每日签到「加油好礼限时领」(ActSignZsy2026) 512-bit RSA 公钥 (逆向自签到前端 index.*.js):
+//   请求头 leaf: Base64(RSA-512-PKCS1v15(随机16位hex密钥))
+//   请求头 sign: Base64(AES-128-ECB-PKCS7(明文, 随机16位hex密钥))
+const ZSY_PUB_N_HEX =
+  'AA20481E8E4D56DAE14C77141E29107D277C656821B6F6866B9F8F2E948D98B5' +
+  '43651ACBFA89E355D406A52CE891DCE9DD2D04BE89A35F5A58E9899D8749CDA9';
+
 // ========================= 存储 =========================
 const K = {
   token: 'bj10086_token',           // 签到活动 token (UUID)
@@ -76,9 +86,22 @@ const K = {
   wlMobile: 'bj10086_wlMobile',     // 脱敏手机号, 形如 138****0000
 };
 
-function pget(key) { try { return $prefs.getValueForKey(key); } catch (e) { return null; } }
+function pget(key) {
+  try {
+    if (typeof $prefs.valueForKey === 'function') return $prefs.valueForKey(key);
+    if (typeof $prefs.getValueForKey === 'function') return $prefs.getValueForKey(key);
+  } catch (e) {}
+  return null;
+}
 function pset(key, val) { try { $prefs.setValueForKey(String(val), key); } catch (e) {} }
 function pdel(key) { pset(key, ''); }
+
+function pbool(key, fallback) {
+  const v = pget(key);
+  if (v === null || v === undefined || v === '') return fallback;
+  const s = String(v).trim().toLowerCase();
+  return s === 'true' || s === '1';
+}
 
 function todayStr() {
   const d = new Date();
@@ -87,6 +110,8 @@ function todayStr() {
 
 // BoxJS / $prefs 参数: ntfy 主题(键 bj10086_ntfy), 其次脚本内置默认(发布版留空)
 CONF.ntfyUrl = (pget('bj10086_ntfy') || '').trim() || CONF.ntfyUrl;
+CONF.claimMonthly = pbool('bj10086_claim_monthly', CONF.claimMonthly);
+CONF.claimFlip = pbool('bj10086_claim_flip', CONF.claimFlip);
 // constid 兜底: 无捕获值时生成随机指纹存本地, 之后固定使用
 if (!CONF.constidFallback) {
   let stored = pget('bj10086_constid_fallback');
@@ -203,6 +228,7 @@ function aesEcbEncrypt(keyStr, plainBytes) {
 
 // ========================= RSA PKCS#1 v1.5 =========================
 const RSA_N = BigInt('0x' + COC_PUB_N_HEX);
+const ZSY_RSA_N = BigInt('0x' + ZSY_PUB_N_HEX);
 function modPow(base, exp, mod) {
   let r = 1n, b = base % mod;
   while (exp > 0n) {
@@ -212,14 +238,14 @@ function modPow(base, exp, mod) {
   }
   return r;
 }
-function rsaEncryptPkcs1(msgBytes) {
-  const k = 256; // 2048-bit
+function rsaEncryptPkcs1(msgBytes, kBytes = 256, modN = RSA_N) {
+  const k = kBytes;
   if (msgBytes.length > k - 11) throw new Error('RSA: message too long');
   const em = [0x00, 0x02];
   while (em.length < k - msgBytes.length - 1) em.push(1 + Math.floor(Math.random() * 255));
   em.push(0x00);
   for (const b of msgBytes) em.push(b);
-  const c = modPow(BigInt('0x' + em.map(b => b.toString(16).padStart(2, '0')).join('')), BigInt(COC_PUB_E), RSA_N);
+  const c = modPow(BigInt('0x' + em.map(b => b.toString(16).padStart(2, '0')).join('')), BigInt(COC_PUB_E), modN);
   const hex = c.toString(16).padStart(k * 2, '0');
   const out = new Array(k);
   for (let i = 0; i < k; i++) out[i] = parseInt(hex.substr(i * 2, 2), 16);
@@ -244,8 +270,17 @@ function utf8Bytes(str) {
 function cocEncrypt(payloadObj) {
   const key = randHex16(); // 16 个 hex 字符, 直接作为 AES-128 的 UTF-8 密钥
   const cipher = b64encode(aesEcbEncrypt(key, utf8Bytes(JSON.stringify(payloadObj))));
-  const aurora = b64encode(rsaEncryptPkcs1(utf8Bytes(key)));
+  const aurora = b64encode(rsaEncryptPkcs1(utf8Bytes(key), 256, RSA_N));
   return { cocEnContent: cipher, cocAurora: aurora };
+}
+
+// ActSignZsy2026 加油好礼签名头 {leaf, sign}
+function zsyHeaders(signPlain, fixedKey) {
+  const key = fixedKey || randHex16();
+  return {
+    leaf: b64encode(rsaEncryptPkcs1(utf8Bytes(key), 64, ZSY_RSA_N)),
+    sign: b64encode(aesEcbEncrypt(key, utf8Bytes(signPlain))),
+  };
 }
 
 // ========================= HTTP =========================
@@ -262,7 +297,7 @@ const signHeaders = () => ({
   'User-Agent': CONF.ua,
   'Accept': 'application/json, text/plain, */*',
   'Origin': 'https://h5.bj.10086.cn',
-  'Referer': 'https://h5.bj.10086.cn/cmcc_app/checkin/index.html',
+  'Referer': 'https://h5.bj.10086.cn/cmcc_app/checkin/index.html?channelId=P00000132551&yx=1391563124',
 });
 const cocHeaders = wlToken => ({
   'User-Agent': CONF.ua,
@@ -274,33 +309,170 @@ const cocHeaders = wlToken => ({
 });
 
 // ========================= 签到 =========================
+function formatPrizes(prizelist) {
+  if (!Array.isArray(prizelist)) return [];
+  return prizelist
+    .filter(p => String(p && p.prizeType || '') !== '5')
+    .map(p => (p && (p.prizeDesc || p.prizeName)) || String((p && p.prizeId) || ''));
+}
+
+async function bjSignReq(method, path, token, params, extraHeaders) {
+  const allParams = Object.assign({ transactionid: Date.now(), token }, params || {});
+  const qs = Object.keys(allParams)
+    .filter(k => allParams[k] !== undefined && allParams[k] !== null)
+    .map(k => encodeURIComponent(k) + '=' + encodeURIComponent(String(allParams[k])))
+    .join('&');
+  const url = 'https://h5.bj.10086.cn' + path + '?' + qs;
+  const headers = Object.assign(signHeaders(), extraHeaders || {});
+  const opts = { url, method, headers };
+  if (method === 'POST') opts.body = '';
+  return httpJson(opts);
+}
+
 async function checkinFlow(lines) {
   const token = pget(K.token);
   if (!token) {
     lines.push('❌ 签到: 尚未捕获凭证\n请打开 App → 签到赢好礼 页面(需开着圈X MITM)');
     return;
   }
-  if (pget(K.lastSign) === todayStr()) {
-    lines.push('✅ 签到: 今日已完成');
+  const constid = pget(K.constid) || CONF.constidFallback;
+
+  // Step A: 查询签到状态与账号信息
+  const signInfo = await bjSignReq('POST', '/ActSignIn2023/getSignIn/JT/ActSignIn2023JT', token);
+  if (String(signInfo.result) === '-99999') {
+    lines.push('⚠️ 签到: Token 已失效 (-99999)，请打开 App 签到页刷新凭证');
     return;
   }
-  const constid = pget(K.constid) || CONF.constidFallback;
-  const tid = Date.now();
-  const url = 'https://h5.bj.10086.cn/ActSignIn2023/doPrize/JT/ActSignIn2023JT' +
-    '?token=' + encodeURIComponent(token) + '&type=sign&constid=' + encodeURIComponent(constid) + '&transactionid=' + tid;
-  const r = await httpJson({ url, method: 'POST', headers: signHeaders(), body: '' });
-  if (r.result === 0) {
+  if (signInfo.result !== undefined && String(signInfo.result) !== '0') {
+    lines.push('⚠️ 签到查询异常: ' + (signInfo.errmsg || signInfo.message || JSON.stringify(signInfo).slice(0, 100)));
+    return;
+  }
+  const mask = signInfo.misdnmask || '本机';
+
+  // Step B: 每日签到
+  if (signInfo.isSignIn) {
     pset(K.lastSign, todayStr());
-    lines.push('🎉 签到: 成功 (' + (r.misdnmask || '本机') + ')');
+    const todayPrizes = (signInfo.signInList || [])
+      .map(x => (x.signInDate ? x.signInDate + ':' : '') + (x.signInPrize || ''))
+      .filter(Boolean);
+    lines.push('✅ 签到: 今日已完成 (' + mask + ')' + (todayPrizes.length ? ' [' + todayPrizes.join(', ') + ']' : ''));
   } else {
-    const msg = String(r.errmsg || '') + String(r.message || '');
-    if (/已签/.test(msg) || /已签/.test(JSON.stringify(r))) {
+    const r = await bjSignReq('POST', '/ActSignIn2023/doPrize/JT/ActSignIn2023JT', token, { type: 'sign', constid });
+    if (String(r.result) === '0') {
       pset(K.lastSign, todayStr());
-      lines.push('✅ 签到: 今日已签过');
+      const prizes = formatPrizes(r.prizelist);
+      lines.push('🎉 签到: 成功 (' + (r.misdnmask || mask) + ')' + (prizes.length ? ' 获得: ' + prizes.join(', ') : ''));
+    } else if (String(r.result) === '-114' || /已签/.test(String(r.errmsg || '') + String(r.message || ''))) {
+      pset(K.lastSign, todayStr());
+      lines.push('✅ 签到: 今日已签过 (' + mask + ')');
     } else {
       lines.push('⚠️ 签到: ' + (r.errmsg || r.message || '未知响应 ' + JSON.stringify(r).slice(0, 80)) +
         '\n(若提示 token 失效, 请打开 App 签到页刷新凭证)');
     }
+  }
+
+  // Step C: 加油好礼限时领 (ActSignZsy2026)
+  try {
+    const zsyMain = await bjSignReq(
+      'POST',
+      '/ActSignIn2023/zsy/getActivityMain/JT/ActSignZsy2026',
+      token,
+      {},
+      zsyHeaders('ActSignZsy2026,' + token)
+    );
+    if (String(zsyMain.result) === '0' && Number(zsyMain.remainNum || 0) > 0) {
+      const zsyRes = await bjSignReq(
+        'POST',
+        '/ActSignIn2023/zsy/customPrize/JT/ActSignZsy2026',
+        token,
+        { type: 'zsy' },
+        zsyHeaders('ActSignZsy2026,' + token + ',zsy')
+      );
+      if (String(zsyRes.result) === '0') {
+        const prizes = formatPrizes(zsyRes.prizelist);
+        lines.push('🎁 加油好礼: ' + (prizes.length ? prizes.join(', ') : '谢谢参与'));
+      } else {
+        lines.push('⚠️ 加油好礼: ' + (zsyRes.errmsg || zsyRes.result));
+      }
+    }
+  } catch (e) {
+    lines.push('⚠️ 加油好礼异常: ' + (e && e.message ? e.message : e));
+  }
+
+  // Step D: 7 天特惠礼包 & 满月签奖励
+  try {
+    const tjlb7 = await bjSignReq('POST', '/ActSignIn2023/queryTjlb7DayInfo/JT/ActSignIn2023JT', token);
+    const has7 = (tjlb7.lb7DayList || []).some(x => String(x.status) === '1');
+    if (has7) {
+      const r7 = await bjSignReq('GET', '/ActSignIn2023/customPrize/JT/ActSignIn2023JT', token, { type: 'tjlb7' });
+      const prizes = formatPrizes(r7.prizelist);
+      lines.push('🎁 7天礼包: ' + (prizes.length ? prizes.join(', ') : (r7.errmsg || '已触发')));
+    }
+    const info = await bjSignReq('GET', '/ActSignIn2023/queryTjlbInfo/JT/ActSignIn2023JT', token);
+    if (String(info.signFullStatus) === '1') {
+      const rf = await bjSignReq('GET', '/ActSignIn2023/customPrize/JT/ActSignIn2023JT', token, { type: 'signFull', constid });
+      const prizes = formatPrizes(rf.prizelist);
+      lines.push('🎁 满月签: ' + (prizes.length ? prizes.join(', ') : (rf.errmsg || '已触发')));
+    }
+  } catch (e) {
+    lines.push('⚠️ 礼包检测异常: ' + (e && e.message ? e.message : e));
+  }
+
+  // Step E: 连续月签 (ContinuousSignIn2026)
+  const claimMonthly = pbool('bj10086_claim_monthly', CONF.claimMonthly);
+  try {
+    const cont = await bjSignReq('POST', '/ActSignIn2023/ContinuousSignIn/getActivityMain/JT/ContinuousSignIn2026', token);
+    if (String(cont.result) === '0') {
+      const unclaimed = (cont.list || []).filter(m => m.signStatus === 1 && m.signPrize && m.prizeStatus === 0);
+      if (unclaimed.length > 0) {
+        if (claimMonthly) {
+          for (const m of unclaimed) {
+            const mr = await bjSignReq(
+              'POST',
+              '/ActSignIn2023/ContinuousSignIn/customPrize/JT/ContinuousSignIn2026',
+              token,
+              { month: m.month }
+            );
+            if (String(mr.result) === '0') {
+              const prizes = formatPrizes(mr.prizelist);
+              lines.push('🎁 连续月签 ' + m.month + '月: ' + (prizes.length ? prizes.join(', ') : '领取成功'));
+            } else {
+              lines.push('⚠️ 连续月签 ' + m.month + '月失败: ' + (mr.errmsg || mr.result));
+            }
+          }
+        } else {
+          const desc = unclaimed.map(m => m.month + '月(' + m.signPrize + ')').join(', ');
+          lines.push('🎁 待领连续月签: ' + desc + '（可在 BoxJS 开启自动领取）');
+        }
+      }
+    }
+  } catch (e) {
+    lines.push('⚠️ 连续月签异常: ' + (e && e.message ? e.message : e));
+  }
+
+  // Step F: 签到翻牌 (ActSignintoflipJT)
+  const claimFlip = pbool('bj10086_claim_flip', CONF.claimFlip);
+  try {
+    const flip = await bjSignReq('POST', '/ActSignintoflip/queryStatus/JT/ActSignintoflipJT', token);
+    const cnt = Number(flip.count || 0);
+    if (cnt > 0) {
+      if (claimFlip) {
+        for (let i = 0; i < cnt; i++) {
+          const fr = await bjSignReq('POST', '/ActSignintoflip/doPrize/JT/ActSignintoflipJT', token);
+          if (String(fr.result) === '0') {
+            const prizes = formatPrizes(fr.prizelist);
+            lines.push('🃏 签到翻牌: ' + (prizes.length ? prizes.join(', ') : '谢谢参与'));
+          } else {
+            lines.push('⚠️ 签到翻牌失败: ' + (fr.errmsg || fr.result));
+            break;
+          }
+        }
+      } else {
+        lines.push('🃏 签到翻牌: 有 ' + cnt + ' 次机会（可在 BoxJS 开启自动翻牌）');
+      }
+    }
+  } catch (e) {
+    lines.push('⚠️ 签到翻牌异常: ' + (e && e.message ? e.message : e));
   }
 }
 
@@ -469,8 +641,12 @@ function hookMain() {
       try {
         const j = JSON.parse($response.body);
         if (j.token && /^[0-9a-f-]{36}$/i.test(j.token)) {
+          const prev = pget(K.token);
           pset(K.token, j.token);
           pset(K.pending, '1');
+          if (prev !== j.token && typeof $notify === 'function') {
+            $notify('北京移动凭证', '已更新签到 Token', j.misdnmask || '');
+          }
         }
       } catch (e) {}
       $done({});
@@ -504,7 +680,7 @@ async function cronMain() {
 
   // 同一时刻多个 task 行触发时只跑一次(有 pending 标记则不受限)
   if (!pending && now - Number(pget(K.lastRun) || 0) < 5 * 60 * 1000) { $done(); return; }
-  const dailyDue = new Date().getHours() === 9 && pget(K.lastDaily) !== todayStr();
+  const dailyDue = new Date().getHours() >= 9 && pget(K.lastDaily) !== todayStr();
   if (!pending && !dailyDue) { pset(K.lastRun, now); $done(); return; }
   pset(K.lastRun, now);
 
@@ -513,7 +689,7 @@ async function cronMain() {
   try { await wlFlow(lines); } catch (e) { lines.push('⚠️ 网龄: 异常 ' + (e && e.message ? e.message : e)); }
 
   pdel(K.pending);
-  if (new Date().getHours() === 9) pset(K.lastDaily, todayStr());
+  if (dailyDue) pset(K.lastDaily, todayStr());
 
   if (lines.length) {
     $notify('中国移动 任务', todayStr(), lines.join('\n——\n'));
@@ -530,5 +706,19 @@ if ((typeof $request !== 'undefined' && $request) || (typeof $response !== 'unde
 
 // 供本地 Node 测试使用
 if (typeof module !== 'undefined') {
-  module.exports = { b64encode, aesEcbEncrypt, cocEncrypt, randHex16, gfMul };
+  module.exports = {
+    b64encode,
+    aesEcbEncrypt,
+    rsaEncryptPkcs1,
+    cocEncrypt,
+    zsyHeaders,
+    randHex16,
+    gfMul,
+    ZSY_RSA_N,
+    pget,
+    pset,
+    checkinFlow,
+    hookMain,
+    cronMain,
+  };
 }
