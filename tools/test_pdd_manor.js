@@ -245,11 +245,59 @@ async function testRiskControlTransparency() {
   console.log('[PASS] Risk-control errors are surfaced transparently');
 }
 
+async function testHeaderOnlyCaptureAndFallback() {
+  for (const k of Object.keys(store)) delete store[k];
+  notifications.length = 0;
+
+  // 1) AccessToken header without Cookie should populate pdd_manor_cookie
+  global.$request = {
+    url: 'https://api.pinduoduo.com/api/galilei/refresh/token?pdduid=123',
+    headers: { AccessToken: 'hdr_tok_only' },
+  };
+  pdd.hookMain();
+  assert.strictEqual(pdd.extractCookieVal(store.pdd_manor_cookie, 'PDDAccessToken'), 'hdr_tok_only');
+  assert.strictEqual(store.ddgyck, 'hdr_tok_only');
+  assert.strictEqual(notifications.length, 1);
+  delete global.$request;
+
+  // 2) Fallback from pdd_access_token when pdd_manor_cookie is empty
+  for (const k of Object.keys(store)) delete store[k];
+  notifications.length = 0;
+  store.pdd_access_token = 'tok_from_pdd_capture';
+  store.pdd_manor_water_times = '0';
+  store.pdd_manor_steal_water = 'false';
+  store.pdd_manor_claim_missions = 'false';
+
+  let seenCookie = '';
+  global.$task = {
+    fetch: async ({ url, headers }) => {
+      if (url.includes('/garden_index_lz_0.html')) {
+        seenCookie = headers.Cookie;
+        const raw = {
+          globalStore: {
+            playerInfo: {
+              user_manor_info: { uid: 998877, tubetoken: 'tube_fb', water_amount: 300, product: { level: 5 } },
+            },
+          },
+        };
+        return { headers: {}, body: `<script>window.rawData = ${JSON.stringify(raw)};</script>` };
+      }
+      throw new Error('Unexpected URL: ' + url);
+    },
+  };
+
+  await pdd.cronMain();
+  assert.ok(seenCookie.includes('PDDAccessToken=tok_from_pdd_capture'));
+  assert.ok(store.pdd_manor_cookie.includes('PDDAccessToken=tok_from_pdd_capture'));
+  console.log('[PASS] AccessToken header capture and pdd_access_token fallback work');
+}
+
 (async () => {
   testExtractRawDataWithBracesInStrings();
   testHookCapture();
   await testCronMainFullFlow();
   await testRiskControlTransparency();
+  await testHeaderOnlyCaptureAndFallback();
 })().catch((err) => {
   console.error(err);
   process.exit(1);

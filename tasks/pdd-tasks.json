@@ -3,6 +3,6 @@
     "description": "拼多多多多果园（自研微信小程序版）：三餐领水 + 滴水壶 + 达标任务 + 好友偷水 + 定时浇水，见 pdd_manor.README.md",
     "raw": "https://raw.githubusercontent.com/xiaotaiye88/qx-jd-scripts/master/tasks/pdd-tasks.json",
     "task": [
-        "30 7,12,19 * * * https://raw.githubusercontent.com/xiaotaiye88/qx-jd-scripts/master/pdd_manor.js?v=v20261209, tag=拼多多果园(自研), img-url=https://raw.githubusercontent.com/58xinian/icon/master/jingxi.png, enabled=true"
+        "30 7,12,19 * * * https://raw.githubusercontent.com/xiaotaiye88/qx-jd-scripts/master/pdd_manor.js?v=v20261209b, tag=拼多多果园(自研), img-url=https://raw.githubusercontent.com/58xinian/icon/master/jingxi.png, enabled=true"
     ]
 }

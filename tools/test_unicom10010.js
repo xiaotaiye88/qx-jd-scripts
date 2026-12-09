@@ -285,10 +285,50 @@ async function testFullCronFlow() {
   console.log('[PASS] cronMain end-to-end executes onLine refresh, signin, monthSign, tasks, and full 通通乡村 flow');
 }
 
+async function testOnLineBootstrapWhenCookieEmpty() {
+  for (const k of Object.keys(store)) delete store[k];
+  notifications.length = 0;
+
+  store.unicom10010_online_body = 'reqtime=1000&token_online=online_boot_1&appId=dummy';
+  store.unicom10010_do_tasks = 'false';
+  store.unicom10010_do_ttvillage = 'false';
+
+  let onlineCalls = 0;
+  global.$task = {
+    fetch: async ({ url }) => {
+      if (url.includes('/mobileService/onLine.htm')) {
+        onlineCalls++;
+        return {
+          headers: { 'Set-Cookie': 'ecs_token=boot_tok; Path=/, c_mobile=18600000000; Path=/' },
+          body: JSON.stringify({ code: '0', token_online: 'online_boot_2' }),
+        };
+      }
+      if (url.includes('/signin/getContinuous')) {
+        return { headers: {}, body: JSON.stringify({ code: '0000', data: { todayIsSignIn: 'y', continueCountCur: '1' } }) };
+      }
+      if (url.includes('/signin/getIntegral')) {
+        return { headers: {}, body: JSON.stringify({ code: '0000', data: { integralTotal: '100' } }) };
+      }
+      if (url.includes('/floor/getMonthSign')) {
+        return { headers: {}, body: JSON.stringify({ code: '0000', data: { taskList: [] } }) };
+      }
+      throw new Error('Unexpected URL: ' + url);
+    },
+  };
+
+  await unicom.cronMain();
+  assert.strictEqual(onlineCalls, 1, 'should call onLine.htm exactly once to bootstrap');
+  assert.strictEqual(unicom.extractCookieVal(store.unicom10010_cookie, 'ecs_token'), 'boot_tok');
+  assert.strictEqual(notifications.length, 1);
+  assert.ok(notifications[0].body.includes('186****0000'));
+  console.log('[PASS] onLine.htm bootstraps Cookie when unicom10010_cookie is initially empty');
+}
+
 (async () => {
   testCookieMergeWithExpiresComma();
   testHookCapture();
   await testFullCronFlow();
+  await testOnLineBootstrapWhenCookieEmpty();
 })().catch((err) => {
   console.error(err);
   process.exit(1);

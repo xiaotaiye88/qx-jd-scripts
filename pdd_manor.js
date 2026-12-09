@@ -473,13 +473,22 @@ function hookMain() {
     }
 
     let tokenVal = extractCookieVal(ck, 'PDDAccessToken') || hdrToken;
+    const existing = pget(K.cookie) || '';
+    const prevToken = extractCookieVal(existing, 'PDDAccessToken');
+    let merged = existing;
+    let updated = false;
+
     if (ck && ck.includes('PDDAccessToken=')) {
-      const existing = pget(K.cookie) || '';
-      const prevToken = extractCookieVal(existing, 'PDDAccessToken');
-      const merged = mergeCookies(existing, ck.split(';'));
+      merged = mergeCookies(existing, ck.split(';'));
+      updated = true;
+    } else if (hdrToken) {
+      merged = mergeCookies(existing, ['PDDAccessToken=' + hdrToken]);
+      updated = true;
+    }
+
+    if (updated) {
       pset(K.cookie, merged);
       tokenVal = extractCookieVal(merged, 'PDDAccessToken') || tokenVal;
-
       if (tokenVal && tokenVal !== prevToken) {
         console.log('[pdd_manor] hook: captured new PDDAccessToken');
         if (typeof $notify === 'function') {
@@ -500,7 +509,15 @@ function hookMain() {
 // ========================= 定时任务模式 =========================
 async function cronMain() {
   console.log('[pdd_manor] cron start ' + todayStr());
-  const cookie = (pget(K.cookie) || '').trim();
+  let cookie = (pget(K.cookie) || '').trim();
+  if (!cookie) {
+    const fallback = (pget('pdd_access_token') || pget(K.legacyToken) || '').trim();
+    if (fallback) {
+      cookie = fallback.includes('=') ? fallback : 'PDDAccessToken=' + fallback;
+      pset(K.cookie, cookie);
+      console.log('[pdd_manor] hydrated cookie from saved AccessToken');
+    }
+  }
   if (!cookie) {
     const msg = '未捕获到 Cookie，请开启圈X重写后在微信小程序打开一次拼多多「多多果园」';
     console.log('[pdd_manor] ' + msg);

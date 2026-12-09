@@ -674,6 +674,12 @@ function hookMain() {
 async function cronMain() {
   console.log('[unicom10010] cron start ' + todayStr());
   let cookie = (pget(K.cookie) || '').trim();
+  let refreshedAlready = false;
+  if (!cookie && (pget(K.onlineBody) || '').trim()) {
+    console.log('[unicom10010] cookie empty, bootstrapping via onLine.htm');
+    cookie = await refreshCookieViaOnLine('');
+    refreshedAlready = true;
+  }
   if (!cookie) {
     const msg = '未捕获到 Cookie，请开启圈X重写后打开一次中国联通 App 首页或签到页';
     console.log('[unicom10010] ' + msg);
@@ -686,7 +692,9 @@ async function cronMain() {
   const lines = ['📱 账号: ' + acct];
 
   // Step 0: 尝试自动续期 Cookie
-  cookie = await refreshCookieViaOnLine(cookie);
+  if (!refreshedAlready) {
+    cookie = await refreshCookieViaOnLine(cookie);
+  }
 
   // Step 1: 每日签到
   let signinOk = true;
