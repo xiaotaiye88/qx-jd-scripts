@@ -3,8 +3,8 @@
     "description": "合集任务订阅：北京移动签到(bj10086) + 中国联通签到与通通乡村(unicom10010) + 拼多多多多果园自研(pdd_manor)",
     "raw": "https://raw.githubusercontent.com/xiaotaiye88/qx-jd-scripts/master/tasks/daily-all-tasks.json",
     "task": [
-        "0 9 * * * https://raw.githubusercontent.com/xiaotaiye88/qx-jd-scripts/master/bj10086.js?v=v20261209, tag=移动签到, img-url=https://raw.githubusercontent.com/Orz-3/mini/master/Color/10086.png, enabled=true",
-        "15 8 * * * https://raw.githubusercontent.com/xiaotaiye88/qx-jd-scripts/master/unicom10010.js?v=v20261209b, tag=联通签到与通通乡村, img-url=https://raw.githubusercontent.com/Orz-3/mini/master/Color/10010.png, enabled=true",
+        "0 9 * * * https://raw.githubusercontent.com/xiaotaiye88/qx-jd-scripts/master/bj10086.js?v=v20261209f, tag=移动签到, img-url=https://raw.githubusercontent.com/Orz-3/mini/master/Color/10086.png, enabled=true",
+        "15 8 * * * https://raw.githubusercontent.com/xiaotaiye88/qx-jd-scripts/master/unicom10010.js?v=v20261209f, tag=联通签到与通通乡村, img-url=https://raw.githubusercontent.com/Orz-3/mini/master/Color/10010.png, enabled=true",
         "30 7,12,19 * * * https://raw.githubusercontent.com/xiaotaiye88/qx-jd-scripts/master/pdd_manor.js?v=v20261209e, tag=拼多多果园(自研), img-url=https://raw.githubusercontent.com/58xinian/icon/master/jingxi.png, enabled=true"
     ]
 }

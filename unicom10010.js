@@ -25,9 +25,11 @@ const CONF = {
   ttCharge: true,     // 通通乡村自动充能/收获 (BoxJS 键 unicom10010_tt_charge)
   ttChannel: '225',
   maxChargePerRun: 12,
+  delayScale: 1,      // 账号间停顿缩放系数 (测试时设为 0)
 };
 
 const K = {
+  accounts: 'unicom10010_accounts',
   cookie: 'unicom10010_cookie',
   onlineUrl: 'unicom10010_online_url',
   onlineBody: 'unicom10010_online_body',
@@ -66,6 +68,21 @@ function sameDayMs(tsA, tsB) {
 }
 
 const sleep = ms => new Promise(res => setTimeout(res, ms));
+
+async function humanDelay(minMs, maxMs) {
+  const scale = Number(CONF.delayScale);
+  if (!Number.isFinite(scale) || scale <= 0) return;
+  const ms = Math.round((minMs + Math.random() * Math.max(0, maxMs - minMs)) * scale);
+  if (ms > 0) await sleep(ms);
+}
+
+function splitMultiCookie(raw) {
+  if (!raw) return [];
+  return String(raw)
+    .split(/[\r\n@]+/)
+    .map(s => s.trim())
+    .filter(s => s && s.includes('='));
+}
 
 // ========================= Cookie / Header 工具 =========================
 function getHeader(headers, name) {
@@ -126,6 +143,203 @@ function maskMobile(val) {
   return s || '未知账号';
 }
 
+function extractAccountId(cookieStr) {
+  return (
+    extractCookieVal(cookieStr, 'c_mobile') ||
+    extractCookieVal(cookieStr, 'u_account') ||
+    extractCookieVal(cookieStr, 'c_id') ||
+    ''
+  );
+}
+
+function makeAccountDefaults(raw) {
+  const a = raw && typeof raw === 'object' ? Object.assign({}, raw) : {};
+  a.cookie = String(a.cookie || '').trim();
+  const inferredId = extractAccountId(a.cookie);
+  a.id = String(a.id || inferredId || 'default').trim();
+  a.name = String(a.name || (a.id && a.id !== 'default' ? maskMobile(a.id) : '默认账号')).trim();
+  a.onlineUrl = String(a.onlineUrl || '').trim();
+  a.onlineBody = String(a.onlineBody || '').trim();
+  a.appUa = String(a.appUa || '').trim();
+  a.imei = String(a.imei || '').trim();
+  a.updatedAt = Number(a.updatedAt || 0) || 0;
+  return a;
+}
+
+function dedupeAccounts(list) {
+  const out = [];
+  for (const item of list || []) {
+    const a = makeAccountDefaults(item);
+    if (!a.cookie && !a.onlineBody) continue;
+    const match = out.find(x =>
+      (a.id && a.id !== 'default' && x.id === a.id) ||
+      (a.id === 'default' && x.id === 'default')
+    );
+    if (match) {
+      if (a.cookie) match.cookie = mergeCookies(match.cookie, a.cookie.split(';'));
+      for (const f of ['onlineUrl', 'onlineBody', 'appUa', 'imei']) {
+        if (a[f] && (!match[f] || a.updatedAt >= match.updatedAt)) match[f] = a[f];
+      }
+      if (a.updatedAt > match.updatedAt) match.updatedAt = a.updatedAt;
+      const realId = extractAccountId(match.cookie);
+      if (realId) {
+        match.id = realId;
+        match.name = maskMobile(realId);
+      }
+    } else {
+      out.push(a);
+    }
+  }
+  return out;
+}
+
+function loadAccounts() {
+  let list = [];
+  const rawArr = (pget(K.accounts) || '').trim();
+  if (rawArr) {
+    try {
+      const parsed = JSON.parse(rawArr);
+      if (Array.isArray(parsed)) list = parsed.map(makeAccountDefaults);
+    } catch (e) {}
+  }
+
+  const cookies = splitMultiCookie(pget(K.cookie));
+  const legacyOnlineUrl = (pget(K.onlineUrl) || '').trim();
+  const legacyOnlineBody = (pget(K.onlineBody) || '').trim();
+  const legacyAppUa = (pget(K.appUa) || '').trim();
+  const legacyImei = (pget(K.imei) || '').trim();
+
+  for (let i = 0; i < cookies.length; i++) {
+    const ck = cookies[i];
+    const id = extractAccountId(ck) || 'default';
+    const existing = list.find(a =>
+      (id !== 'default' && a.id === id) ||
+      (cookies.length === 1 && a.id === 'default') ||
+      (id === 'default' && a.cookie === ck)
+    );
+    if (existing) {
+      existing.cookie = mergeCookies(existing.cookie, ck.split(';'));
+      if (id !== 'default') {
+        existing.id = id;
+        existing.name = maskMobile(id);
+      }
+      if (cookies.length === 1) {
+        if (!existing.onlineUrl && legacyOnlineUrl) existing.onlineUrl = legacyOnlineUrl;
+        if (!existing.onlineBody && legacyOnlineBody) existing.onlineBody = legacyOnlineBody;
+        if (!existing.appUa && legacyAppUa) existing.appUa = legacyAppUa;
+        if (!existing.imei && legacyImei) existing.imei = legacyImei;
+      }
+    } else {
+      list.push(makeAccountDefaults({
+        id,
+        name: id !== 'default' ? maskMobile(id) : '默认账号',
+        cookie: ck,
+        onlineUrl: cookies.length === 1 ? legacyOnlineUrl : '',
+        onlineBody: cookies.length === 1 ? legacyOnlineBody : '',
+        appUa: cookies.length === 1 ? legacyAppUa : '',
+        imei: cookies.length === 1 ? legacyImei : '',
+      }));
+    }
+  }
+
+  if (!cookies.length && legacyOnlineBody) {
+    const existing = list.find(a => a.onlineBody === legacyOnlineBody || a.id === 'default');
+    if (existing) {
+      if (!existing.onlineBody) existing.onlineBody = legacyOnlineBody;
+      if (!existing.onlineUrl && legacyOnlineUrl) existing.onlineUrl = legacyOnlineUrl;
+      if (!existing.appUa && legacyAppUa) existing.appUa = legacyAppUa;
+      if (!existing.imei && legacyImei) existing.imei = legacyImei;
+    } else {
+      list.push(makeAccountDefaults({
+        id: 'default',
+        name: '待刷新账号',
+        cookie: '',
+        onlineUrl: legacyOnlineUrl,
+        onlineBody: legacyOnlineBody,
+        appUa: legacyAppUa,
+        imei: legacyImei,
+      }));
+    }
+  }
+
+  return dedupeAccounts(list);
+}
+
+function saveAccounts(accounts) {
+  const cleaned = dedupeAccounts(accounts);
+  pset(K.accounts, JSON.stringify(cleaned));
+  if (cleaned.length === 1) {
+    const a = cleaned[0];
+    if (a.cookie) pset(K.cookie, a.cookie);
+    if (a.onlineUrl) pset(K.onlineUrl, a.onlineUrl);
+    if (a.onlineBody) pset(K.onlineBody, a.onlineBody);
+    if (a.appUa) pset(K.appUa, a.appUa);
+    if (a.imei) pset(K.imei, a.imei);
+  }
+  return cleaned;
+}
+
+function upsertAccount(patch) {
+  const accounts = loadAccounts();
+  const patchId = patch.id || extractAccountId(patch.cookie || '') || '';
+  const patchToken = extractCookieVal(patch.cookie || '', 'ecs_token');
+  let target = null;
+
+  if (patchId) {
+    target = accounts.find(a => a.id === patchId);
+  }
+  if (!target && patchToken) {
+    target = accounts.find(a => extractCookieVal(a.cookie, 'ecs_token') === patchToken);
+  }
+  if (!target && !patchId) {
+    target = accounts.find(a => a.id === 'default') || (accounts.length === 1 ? accounts[0] : null);
+  }
+
+  const isNew = !target;
+  const prevToken = target ? extractCookieVal(target.cookie, 'ecs_token') : '';
+  const prevOnline = target ? target.onlineBody : '';
+
+  if (!target) {
+    target = makeAccountDefaults({ id: patchId || 'default' });
+    accounts.push(target);
+  }
+
+  if (patch.cookie) {
+    target.cookie = mergeCookies(target.cookie, patch.cookie.split(';'));
+  }
+  if (patchId && (target.id === 'default' || target.id === patchId)) {
+    target.id = patchId;
+    target.name = maskMobile(patchId);
+  } else {
+    const ckId = extractAccountId(target.cookie);
+    if (ckId) {
+      target.id = ckId;
+      target.name = maskMobile(ckId);
+    }
+  }
+  if (patch.onlineUrl) target.onlineUrl = patch.onlineUrl;
+  if (patch.onlineBody) target.onlineBody = patch.onlineBody;
+  if (patch.appUa) target.appUa = patch.appUa;
+  if (patch.imei) target.imei = patch.imei;
+  target.updatedAt = Date.now();
+
+  const saved = saveAccounts(accounts);
+  const finalAcct = saved.find(a => a.id === target.id) || target;
+  const nextToken = extractCookieVal(finalAcct.cookie, 'ecs_token');
+  const nextOnline = finalAcct.onlineBody;
+
+  const tmNew = (nextOnline.match(/(?:^|&)token_online=([^&]+)/) || [])[1] || '';
+  const tmOld = (prevOnline.match(/(?:^|&)token_online=([^&]+)/) || [])[1] || '';
+
+  return {
+    account: finalAcct,
+    isNew,
+    tokenChanged: Boolean(nextToken && nextToken !== prevToken),
+    onlineChanged: Boolean(tmNew && tmNew !== tmOld),
+    total: saved.length,
+  };
+}
+
 // ========================= HTTP 请求封装 =========================
 function httpFetch(opts) {
   return new Promise((resolve, reject) => {
@@ -155,12 +369,14 @@ function actHeaders(cookie) {
 }
 
 // ========================= Module 0: onLine.htm 自动续期 =========================
-async function refreshCookieViaOnLine(cookie) {
-  const onlineBody = (pget(K.onlineBody) || '').trim();
+async function refreshCookieViaOnLine(arg) {
+  const isAcct = arg && typeof arg === 'object';
+  const cookie = isAcct ? (arg.cookie || '') : String(arg || '');
+  const onlineBody = (isAcct ? arg.onlineBody : pget(K.onlineBody) || '').trim();
   if (!onlineBody) return cookie;
 
-  const onlineUrl = (pget(K.onlineUrl) || '').trim() || CONF.defaultOnlineUrl;
-  const appUa = (pget(K.appUa) || '').trim() || CONF.appUa;
+  const onlineUrl = (isAcct ? arg.onlineUrl : pget(K.onlineUrl) || '').trim() || CONF.defaultOnlineUrl;
+  const appUa = (isAcct ? arg.appUa : pget(K.appUa) || '').trim() || CONF.appUa;
   const updatedBody = onlineBody.replace(/(^|&)reqtime=\d+/, '$1reqtime=' + Date.now());
 
   try {
@@ -179,12 +395,27 @@ async function refreshCookieViaOnLine(cookie) {
     let nextCookie = cookie;
     if (sc) {
       nextCookie = mergeCookies(cookie, sc);
-      pset(K.cookie, nextCookie);
+      if (isAcct) {
+        arg.cookie = nextCookie;
+      } else {
+        pset(K.cookie, nextCookie);
+      }
     }
     if (data && String(data.code) === '0') {
       if (data.token_online) {
         const rotated = updatedBody.replace(/(^|&)token_online=[^&]*/, '$1token_online=' + encodeURIComponent(data.token_online));
-        pset(K.onlineBody, rotated);
+        if (isAcct) {
+          arg.onlineBody = rotated;
+        } else {
+          pset(K.onlineBody, rotated);
+        }
+      }
+      if (isAcct) {
+        const realId = extractAccountId(nextCookie) || (data.desmobile && /^1\d{10}$/.test(String(data.desmobile)) ? String(data.desmobile) : '');
+        if (realId && arg.id === 'default') {
+          arg.id = realId;
+          arg.name = maskMobile(realId);
+        }
       }
       console.log('[unicom10010] onLine refresh ok (ecs_token=' + (extractCookieVal(nextCookie, 'ecs_token') ? 'present' : 'missing') + ')');
     } else {
@@ -198,8 +429,8 @@ async function refreshCookieViaOnLine(cookie) {
 }
 
 // ========================= Module 1: 每日签到 =========================
-async function signinFlow(cookie, lines) {
-  const imei = (pget(K.imei) || '').trim();
+async function signinFlow(cookie, lines, acctImei) {
+  const imei = (acctImei !== undefined ? String(acctImei || '') : (pget(K.imei) || '')).trim();
   const qUrl =
     'https://activity.10010.com/sixPalaceGridTurntableLottery/signin/getContinuous' +
     '?taskId=&channel=shouye&imei=' + encodeURIComponent(imei);
@@ -618,24 +849,23 @@ function hookMain() {
     // Rule A: onLine.htm 自动续期凭证捕获 (token_online + appId + deviceId...)
     if (/\/mobileService\/onLine\.htm/.test(url) && $request && typeof $request.body === 'string' && $request.body.includes('token_online=')) {
       const body = $request.body;
-      const prevBody = pget(K.onlineBody) || '';
-      const tmNew = (body.match(/(?:^|&)token_online=([^&]+)/) || [])[1] || '';
-      const tmOld = (prevBody.match(/(?:^|&)token_online=([^&]+)/) || [])[1] || '';
-
-      pset(K.onlineUrl, url);
-      pset(K.onlineBody, body);
       const ua = getHeader(headers, 'user-agent');
-      if (ua) pset(K.appUa, ua);
-
       const reqCk = getHeader(headers, 'cookie');
-      if (reqCk && reqCk.includes('ecs_token=')) {
-        pset(K.cookie, mergeCookies(pget(K.cookie) || '', reqCk.split(';')));
-      }
+      const id = extractAccountId(reqCk);
 
-      if (tmNew && tmNew !== tmOld) {
-        console.log('[unicom10010] hook: captured onLine token_online');
+      const res = upsertAccount({
+        id,
+        cookie: reqCk && reqCk.includes('ecs_token=') ? reqCk : '',
+        onlineUrl: url,
+        onlineBody: body,
+        appUa: ua || '',
+      });
+
+      if (res.isNew || res.onlineChanged) {
+        console.log('[unicom10010] hook: captured onLine token_online (' + res.account.name + ', total=' + res.total + ')');
         if (typeof $notify === 'function') {
-          $notify('中国联通凭证', '已捕获自动续期凭证', '支持定时自动刷新 Cookie');
+          const sub = '已捕获自动续期凭证' + (res.total > 1 ? ' (共 ' + res.total + ' 个账号)' : '');
+          $notify('中国联通凭证', sub, '账号: ' + res.account.name + ' (支持定时刷新 Cookie)');
         }
       }
       $done({});
@@ -645,22 +875,21 @@ function hookMain() {
     // Rule B: 通用 .10010.com Cookie + imei 捕获
     const reqCookie = getHeader(headers, 'cookie');
     if (reqCookie && reqCookie.includes('ecs_token=')) {
-      const existing = pget(K.cookie) || '';
-      const oldToken = extractCookieVal(existing, 'ecs_token');
-      const merged = mergeCookies(existing, reqCookie.split(';'));
-      const newToken = extractCookieVal(merged, 'ecs_token');
-      pset(K.cookie, merged);
-
       const imeiMatch = url.match(/[?&]imei=([^&]+)/);
-      if (imeiMatch && imeiMatch[1]) {
-        pset(K.imei, decodeURIComponent(imeiMatch[1]));
-      }
+      const imei = imeiMatch && imeiMatch[1] ? decodeURIComponent(imeiMatch[1]) : '';
+      const id = extractAccountId(reqCookie);
 
-      if (newToken && newToken !== oldToken) {
-        const acct = maskMobile(extractCookieVal(merged, 'c_mobile') || extractCookieVal(merged, 'u_account'));
-        console.log('[unicom10010] hook: captured new ecs_token (' + acct + ')');
+      const res = upsertAccount({
+        id,
+        cookie: reqCookie,
+        imei,
+      });
+
+      if (res.isNew || res.tokenChanged) {
+        console.log('[unicom10010] hook: captured new ecs_token (' + res.account.name + ', total=' + res.total + ')');
         if (typeof $notify === 'function') {
-          $notify('中国联通凭证', '已更新 Cookie', '账号: ' + acct);
+          const sub = '已更新 Cookie' + (res.total > 1 ? ' (共 ' + res.total + ' 个账号)' : '');
+          $notify('中国联通凭证', sub, '账号: ' + res.account.name);
         }
       }
     }
@@ -673,14 +902,8 @@ function hookMain() {
 // ========================= 定时任务模式 =========================
 async function cronMain() {
   console.log('[unicom10010] cron start ' + todayStr());
-  let cookie = (pget(K.cookie) || '').trim();
-  let refreshedAlready = false;
-  if (!cookie && (pget(K.onlineBody) || '').trim()) {
-    console.log('[unicom10010] cookie empty, bootstrapping via onLine.htm');
-    cookie = await refreshCookieViaOnLine('');
-    refreshedAlready = true;
-  }
-  if (!cookie) {
+  const accounts = loadAccounts();
+  if (accounts.length === 0) {
     const msg = '未捕获到 Cookie，请开启圈X重写后打开一次中国联通 App 首页或签到页';
     console.log('[unicom10010] ' + msg);
     if (typeof $notify === 'function') $notify('中国联通 任务', todayStr(), '❌ ' + msg);
@@ -688,35 +911,57 @@ async function cronMain() {
     return;
   }
 
-  const acct = maskMobile(extractCookieVal(cookie, 'c_mobile') || extractCookieVal(cookie, 'u_account'));
-  const lines = ['📱 账号: ' + acct];
+  const blocks = [];
+  for (let i = 0; i < accounts.length; i++) {
+    if (i > 0) await humanDelay(1500, 2500);
+    const acct = accounts[i];
+    const acctLines = [];
 
-  // Step 0: 尝试自动续期 Cookie
-  if (!refreshedAlready) {
-    cookie = await refreshCookieViaOnLine(cookie);
+    if (!acct.cookie && acct.onlineBody) {
+      console.log('[unicom10010] cookie empty, bootstrapping via onLine.htm (' + acct.name + ')');
+      await refreshCookieViaOnLine(acct);
+    } else if (acct.onlineBody) {
+      await refreshCookieViaOnLine(acct);
+    }
+
+    const displayAcct = maskMobile(extractAccountId(acct.cookie) || (acct.id !== 'default' ? acct.id : ''));
+    if (accounts.length > 1) {
+      acctLines.push('━━ [' + (i + 1) + '/' + accounts.length + '] 📱 ' + displayAcct + ' ━━');
+    } else {
+      acctLines.push('📱 账号: ' + displayAcct);
+    }
+
+    if (!acct.cookie) {
+      acctLines.push('❌ 未获取到有效 Cookie，请打开中国联通 App 刷新');
+      blocks.push(acctLines.join('\n——\n'));
+      continue;
+    }
+
+    let signinOk = true;
+    try {
+      const sr = await signinFlow(acct.cookie, acctLines, acct.imei);
+      signinOk = sr.ok;
+    } catch (e) {
+      signinOk = false;
+      acctLines.push('⚠️ 每日签到异常: ' + (e && e.message ? e.message : e));
+    }
+
+    if (signinOk) {
+      try { await monthSignFlow(acct.cookie, acctLines); } catch (e) { acctLines.push('⚠️ 月签礼异常: ' + (e && e.message ? e.message : e)); }
+      try { await dailyTasksFlow(acct.cookie, acctLines); } catch (e) { acctLines.push('⚠️ 每日任务异常: ' + (e && e.message ? e.message : e)); }
+      try { await ttVillageFlow(acct.cookie, acctLines); } catch (e) { acctLines.push('⚠️ 通通乡村异常: ' + (e && e.message ? e.message : e)); }
+    }
+
+    blocks.push(acctLines.join('\n——\n'));
   }
 
-  // Step 1: 每日签到
-  let signinOk = true;
-  try {
-    const sr = await signinFlow(cookie, lines);
-    signinOk = sr.ok;
-  } catch (e) {
-    signinOk = false;
-    lines.push('⚠️ 每日签到异常: ' + (e && e.message ? e.message : e));
-  }
+  saveAccounts(accounts);
 
-  // Step 2-4: 仅在 Cookie 有效时继续执行其余活动
-  if (signinOk) {
-    try { await monthSignFlow(cookie, lines); } catch (e) { lines.push('⚠️ 月签礼异常: ' + (e && e.message ? e.message : e)); }
-    try { await dailyTasksFlow(cookie, lines); } catch (e) { lines.push('⚠️ 每日任务异常: ' + (e && e.message ? e.message : e)); }
-    try { await ttVillageFlow(cookie, lines); } catch (e) { lines.push('⚠️ 通通乡村异常: ' + (e && e.message ? e.message : e)); }
-  }
-
-  const summary = lines.join('\n——\n');
+  const summary = blocks.join('\n\n');
   console.log('[unicom10010] cron done:\n' + summary);
   if (typeof $notify === 'function') {
-    $notify('中国联通 任务', todayStr(), summary);
+    const title = '中国联通 任务' + (accounts.length > 1 ? ' (' + accounts.length + '账号)' : '');
+    $notify(title, todayStr(), summary);
   }
   $done();
 }
@@ -737,9 +982,12 @@ if ((typeof $request !== 'undefined' && $request) || (typeof $response !== 'unde
 // 供本地 Node 测试使用
 if (typeof module !== 'undefined') {
   module.exports = {
+    CONF,
     parseCookieStr,
     mergeCookies,
     extractCookieVal,
+    loadAccounts,
+    saveAccounts,
     refreshCookieViaOnLine,
     signinFlow,
     monthSignFlow,

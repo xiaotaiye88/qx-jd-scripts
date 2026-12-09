@@ -18,6 +18,7 @@ global.$notify = (title, sub, body) => {
 global.$done = () => {};
 
 const unicom = require('../unicom10010.js');
+unicom.CONF.delayScale = 0;
 
 function testCookieMergeWithExpiresComma() {
   const base = 'ecs_token=old_tok; c_mobile=18600000000; other=1';
@@ -324,11 +325,103 @@ async function testOnLineBootstrapWhenCookieEmpty() {
   console.log('[PASS] onLine.htm bootstraps Cookie when unicom10010_cookie is initially empty');
 }
 
+async function testMultiAccountHookAndCron() {
+  for (const k of Object.keys(store)) delete store[k];
+  notifications.length = 0;
+
+  // Capture account 1 onLine + activity
+  global.$request = {
+    url: 'https://loginxx.10010.com/mobileService/onLine.htm',
+    headers: { Cookie: 'ecs_token=tok_a1; c_mobile=18600000001' },
+    body: 'reqtime=1000&token_online=on_a1&appId=app1',
+  };
+  unicom.hookMain();
+
+  // Switch account and capture account 2
+  global.$request = {
+    url: 'https://loginxx.10010.com/mobileService/onLine.htm',
+    headers: { Cookie: 'ecs_token=tok_a2; c_mobile=18600000002' },
+    body: 'reqtime=1000&token_online=on_a2&appId=app2',
+  };
+  unicom.hookMain();
+  delete global.$request;
+
+  const saved = unicom.loadAccounts();
+  assert.strictEqual(saved.length, 2, 'Should keep both Unicom accounts');
+  assert.strictEqual(saved[0].id, '18600000001');
+  assert.strictEqual(saved[1].id, '18600000002');
+  assert.ok(notifications[1].sub.includes('共 2 个账号'));
+
+  store.unicom10010_do_tasks = 'false';
+  store.unicom10010_do_ttvillage = 'false';
+  notifications.length = 0;
+
+  global.$task = {
+    fetch: async ({ url, headers, body }) => {
+      if (url.includes('/mobileService/onLine.htm')) {
+        if (body.includes('on_a1')) {
+          return {
+            headers: { 'Set-Cookie': 'ecs_token=tok_a1_new; Path=/' },
+            body: JSON.stringify({ code: '0', token_online: 'on_a1_rotated' }),
+          };
+        }
+        return {
+          headers: {},
+          body: JSON.stringify({ code: '1', msg: 'expired' }),
+        };
+      }
+      const isAcc1 = (headers.Cookie || '').includes('tok_a1_new');
+      if (url.includes('/signin/getContinuous')) {
+        if (isAcc1) {
+          return { headers: {}, body: JSON.stringify({ code: '0000', data: { todayIsSignIn: 'n', continueCountCur: '5' } }) };
+        }
+        return { headers: {}, body: JSON.stringify({ code: '9999', desc: 'Cookie失效' }) };
+      }
+      if (url.includes('/signin/daySign')) {
+        return { headers: {}, body: JSON.stringify({ code: '0000', data: { prizeName: '0.02元红包' } }) };
+      }
+      if (url.includes('/signin/getIntegral')) {
+        return { headers: {}, body: JSON.stringify({ code: '0000', data: { integralTotal: '888' } }) };
+      }
+      if (url.includes('/floor/getMonthSign')) {
+        return { headers: {}, body: JSON.stringify({ code: '0000', data: { taskList: [] } }) };
+      }
+      throw new Error('Unexpected URL: ' + url);
+    },
+  };
+
+  await unicom.cronMain();
+  assert.strictEqual(notifications.length, 1);
+  const body = notifications[0].body;
+  assert.ok(notifications[0].title.includes('(2账号)'), 'Notification title should show 2 accounts');
+  assert.ok(body.includes('[1/2] 📱 186****0001'), 'Missing account 1 header');
+  assert.ok(body.includes('签到成功 (0.02元红包)'), 'Account 1 should succeed');
+  assert.ok(body.includes('[2/2] 📱 186****0002'), 'Missing account 2 header');
+  assert.ok(body.includes('Cookie失效'), 'Account 2 failure should be isolated');
+
+  const after = unicom.loadAccounts();
+  assert.ok(after[0].onlineBody.includes('on_a1_rotated'), 'Account 1 token_online should rotate');
+  assert.ok(after[1].onlineBody.includes('on_a2'), 'Account 2 onlineBody must stay intact');
+  console.log('[PASS] unicom10010 multi-account capture, independent refresh, sequential run, and isolation work');
+}
+
+function testMultiCookieManualSplit() {
+  for (const k of Object.keys(store)) delete store[k];
+  store.unicom10010_cookie = 'ecs_token=t1; c_mobile=18600000011\necs_token=t2; c_mobile=18600000012';
+  const accts = unicom.loadAccounts();
+  assert.strictEqual(accts.length, 2, 'Should parse newline-separated multi-cookies');
+  assert.strictEqual(accts[0].id, '18600000011');
+  assert.strictEqual(accts[1].id, '18600000012');
+  console.log('[PASS] unicom10010 parses manual multi-cookies');
+}
+
 (async () => {
   testCookieMergeWithExpiresComma();
   testHookCapture();
   await testFullCronFlow();
   await testOnLineBootstrapWhenCookieEmpty();
+  await testMultiAccountHookAndCron();
+  testMultiCookieManualSplit();
 })().catch((err) => {
   console.error(err);
   process.exit(1);

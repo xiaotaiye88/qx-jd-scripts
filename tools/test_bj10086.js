@@ -20,6 +20,7 @@ global.$notify = (title, sub, body) => {
 global.$done = () => {};
 
 const bj = require('../bj10086.js');
+bj.CONF.delayScale = 0;
 
 function testPrefsCompatibility() {
   bj.pset('test_key_v1', 'hello_qx');
@@ -250,6 +251,82 @@ async function testCronMainAlwaysRuns() {
   console.log('[PASS] cronMain always runs even when lastDaily=today and lastRun=now');
 }
 
+async function testMultiAccountHookAndCron() {
+  for (const k of Object.keys(store)) delete store[k];
+  notifications.length = 0;
+
+  // Capture account 1
+  global.$request = { url: 'https://h5.bj.10086.cn/ActivityUnifyLogin/uniTokenValidateH5?token=sso1' };
+  global.$response = {
+    body: JSON.stringify({
+      result: 0,
+      token: '11111111-1111-1111-1111-111111111111',
+      misdnmask: '138****0001',
+    }),
+  };
+  bj.hookMain();
+
+  // Switch account in App and capture account 2
+  global.$response = {
+    body: JSON.stringify({
+      result: 0,
+      token: '22222222-2222-2222-2222-222222222222',
+      misdnmask: '139****0002',
+    }),
+  };
+  bj.hookMain();
+  delete global.$request;
+  delete global.$response;
+
+  const saved = bj.loadAccounts();
+  assert.strictEqual(saved.length, 2, 'Should keep both accounts without overwriting');
+  assert.strictEqual(saved[0].mask, '138****0001');
+  assert.strictEqual(saved[1].mask, '139****0002');
+  assert.strictEqual(notifications.length, 2);
+  assert.ok(notifications[1].sub.includes('共 2 个账号'));
+
+  notifications.length = 0;
+  global.$task = {
+    fetch: async ({ url }) => {
+      const isAcc2 = url.includes('22222222-2222-2222-2222-222222222222');
+      if (isAcc2 && url.includes('/ActSignIn2023/getSignIn/')) {
+        return { body: JSON.stringify({ result: -99999, errmsg: 'token过期' }) };
+      }
+      if (url.includes('/ActSignIn2023/getSignIn/')) {
+        return { body: JSON.stringify({ result: 0, isSignIn: false, misdnmask: '138****0001' }) };
+      }
+      if (url.includes('/ActSignIn2023/doPrize/')) {
+        return { body: JSON.stringify({ result: 0, misdnmask: '138****0001', prizelist: [{ prizeDesc: '50MB', prizeType: 1 }] }) };
+      }
+      if (url.includes('/zsy/getActivityMain/')) return { body: JSON.stringify({ result: 0, remainNum: 0 }) };
+      if (url.includes('/queryTjlb7DayInfo/')) return { body: JSON.stringify({ result: 0, lb7DayList: [] }) };
+      if (url.includes('/queryTjlbInfo/')) return { body: JSON.stringify({ result: 0, signFullStatus: 0 }) };
+      if (url.includes('/ContinuousSignIn/getActivityMain/')) return { body: JSON.stringify({ result: 0, list: [] }) };
+      if (url.includes('/ActSignintoflip/queryStatus/')) return { body: JSON.stringify({ result: 0, count: 0 }) };
+      throw new Error('Unexpected URL: ' + url);
+    },
+  };
+
+  await bj.cronMain();
+  assert.strictEqual(notifications.length, 1);
+  assert.ok(notifications[0].title.includes('(2账号)'), 'Notification title should show 2 accounts');
+  assert.ok(notifications[0].body.includes('[1/2] 📱 138****0001'), 'Missing account 1 header');
+  assert.ok(notifications[0].body.includes('获得: 50MB'), 'Account 1 should succeed');
+  assert.ok(notifications[0].body.includes('[2/2] 📱 139****0002'), 'Missing account 2 header');
+  assert.ok(notifications[0].body.includes('Token 已失效 (-99999)'), 'Account 2 error should be isolated and surfaced');
+  console.log('[PASS] bj10086 multi-account capture, sequential run, and error isolation work');
+}
+
+function testMultiTokenManualSplit() {
+  for (const k of Object.keys(store)) delete store[k];
+  store.bj10086_token = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa@bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb';
+  const accts = bj.loadAccounts();
+  assert.strictEqual(accts.length, 2, 'Should parse @-separated multi-tokens');
+  assert.strictEqual(accts[0].token, 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa');
+  assert.strictEqual(accts[1].token, 'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb');
+  console.log('[PASS] bj10086 parses @-separated manual multi-tokens');
+}
+
 (async () => {
   testPrefsCompatibility();
   testZsyCryptoCrossVerify();
@@ -257,6 +334,8 @@ async function testCronMainAlwaysRuns() {
   testHookCapture();
   await testCheckinFlowEndToEnd();
   await testCronMainAlwaysRuns();
+  await testMultiAccountHookAndCron();
+  testMultiTokenManualSplit();
 })().catch((err) => {
   console.error(err);
   process.exit(1);

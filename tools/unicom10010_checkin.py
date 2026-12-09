@@ -389,11 +389,18 @@ class UnicomClient:
         return {"ok": True, "stats": stats, "carbon_num": carbon_num}
 
 
+def split_multi(raw: str) -> list[str]:
+    """Split multi-account cookies/bodies separated by '@' or newlines."""
+    if not raw:
+        return []
+    return [part.strip() for part in re.split(r"[\r\n@]+", raw) if part.strip()]
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="中国联通（10010）每日签到、月签、任务与通通乡村自动化脚本")
-    parser.add_argument("--cookie", help="包含 ecs_token 的联通 Cookie（默认读取 UNICOM_COOKIE）")
-    parser.add_argument("--online-body", help="onLine.htm 续期表单体（默认读取 UNICOM_ONLINE_BODY）")
-    parser.add_argument("--imei", help="设备 imei（默认读取 UNICOM_IMEI）")
+    parser.add_argument("--cookie", help="包含 ecs_token 的联通 Cookie（支持 @ 或换行分隔多账号，默认读取 UNICOM_COOKIE）")
+    parser.add_argument("--online-body", help="onLine.htm 续期表单体（多账号可用 @ 或换行对齐，默认读取 UNICOM_ONLINE_BODY）")
+    parser.add_argument("--imei", help="设备 imei（多账号可用 @ 或换行对齐，默认读取 UNICOM_IMEI）")
     parser.add_argument("--dry-run", action="store_true", help="仅查询状态，不执行签到/任务/充能")
     parser.add_argument("--no-tasks", action="store_true", help="跳过签到页每日任务")
     parser.add_argument("--no-ttvillage", action="store_true", help="跳过通通乡村活动")
@@ -401,49 +408,62 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--json", action="store_true", help="输出 JSON 格式结果")
     args = parser.parse_args(argv)
 
-    cookie = (args.cookie or os.environ.get("UNICOM_COOKIE", "")).strip()
-    if not cookie:
+    cookies = split_multi(args.cookie or os.environ.get("UNICOM_COOKIE", ""))
+    if not cookies:
         print("[错误] 未提供 --cookie 或环境变量 UNICOM_COOKIE", file=sys.stderr)
         return 1
 
-    online_body = (args.online_body or os.environ.get("UNICOM_ONLINE_BODY", "")).strip()
-    imei = (args.imei or os.environ.get("UNICOM_IMEI", "")).strip()
+    online_bodies = split_multi(args.online_body or os.environ.get("UNICOM_ONLINE_BODY", ""))
+    imeis = split_multi(args.imei or os.environ.get("UNICOM_IMEI", ""))
 
-    client = UnicomClient(cookie=cookie, online_body=online_body, imei=imei)
-    if online_body:
-        try:
-            client.refresh_online()
-        except Exception as exc:  # noqa: BLE001
-            print(f"[警告] onLine 刷新失败: {exc}", file=sys.stderr)
+    reports: list[dict[str, Any]] = []
+    all_ok = True
+    for idx, cookie in enumerate(cookies):
+        if idx > 0:
+            time.sleep(1.5)
+        online_body = online_bodies[idx] if idx < len(online_bodies) else (online_bodies[0] if len(online_bodies) == 1 else "")
+        imei = imeis[idx] if idx < len(imeis) else (imeis[0] if len(imeis) == 1 else "")
 
-    jar = parse_cookie(cookie)
-    acct = mask_mobile(jar.get("c_mobile") or jar.get("u_account") or "")
-    signin_res = client.run_signin(dry_run=args.dry_run)
-    report: dict[str, Any] = {"account": acct, "signin": signin_res}
+        client = UnicomClient(cookie=cookie, online_body=online_body, imei=imei)
+        if online_body:
+            try:
+                client.refresh_online()
+            except Exception as exc:  # noqa: BLE001
+                print(f"[警告] 账号#{idx + 1} onLine 刷新失败: {exc}", file=sys.stderr)
 
-    if signin_res.get("ok"):
-        report["month_sign"] = client.run_month_sign(dry_run=args.dry_run)
-        if not args.no_tasks:
-            report["daily_tasks"] = client.run_daily_tasks(dry_run=args.dry_run)
-        if not args.no_ttvillage:
-            report["tt_village"] = client.run_tt_village(
-                dry_run=args.dry_run,
-                auto_charge=not args.no_charge,
-            )
+        jar = parse_cookie(cookie)
+        acct = mask_mobile(jar.get("c_mobile") or jar.get("u_account") or "")
+        signin_res = client.run_signin(dry_run=args.dry_run)
+        report: dict[str, Any] = {"account": acct, "signin": signin_res}
+
+        if signin_res.get("ok"):
+            report["month_sign"] = client.run_month_sign(dry_run=args.dry_run)
+            if not args.no_tasks:
+                report["daily_tasks"] = client.run_daily_tasks(dry_run=args.dry_run)
+            if not args.no_ttvillage:
+                report["tt_village"] = client.run_tt_village(
+                    dry_run=args.dry_run,
+                    auto_charge=not args.no_charge,
+                )
+        else:
+            all_ok = False
+        reports.append(report)
 
     if args.json:
-        print(json.dumps(report, ensure_ascii=False, indent=2))
+        print(json.dumps(reports[0] if len(reports) == 1 else reports, ensure_ascii=False, indent=2))
     else:
-        print(f"=== 中国联通 ({acct}) ===")
-        print("  签到:", signin_res)
-        if "month_sign" in report and report["month_sign"]:
-            print("  月签礼:", report["month_sign"])
-        if "daily_tasks" in report:
-            print("  每日任务:", report["daily_tasks"])
-        if "tt_village" in report:
-            print("  通通乡村:", report["tt_village"])
+        for report in reports:
+            acct = report["account"]
+            print(f"=== 中国联通 ({acct}) ===")
+            print("  签到:", report["signin"])
+            if "month_sign" in report and report["month_sign"]:
+                print("  月签礼:", report["month_sign"])
+            if "daily_tasks" in report:
+                print("  每日任务:", report["daily_tasks"])
+            if "tt_village" in report:
+                print("  通通乡村:", report["tt_village"])
 
-    return 0 if signin_res.get("ok") else 1
+    return 0 if all_ok else 1
 
 
 if __name__ == "__main__":

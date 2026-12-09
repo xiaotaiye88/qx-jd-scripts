@@ -34,6 +34,7 @@ const CONF = {
 
   claimMonthly: false, // 是否自动领取连续月签奖励 (BoxJS 键 bj10086_claim_monthly)
   claimFlip: false,    // 有签到翻牌机会时是否自动翻牌 (BoxJS 键 bj10086_claim_flip)
+  delayScale: 1,       // 账号间停顿缩放系数 (测试时设为 0)
 
   wl: {
     enabled: true,                    // 网龄自动领取(实验)总开关; false 则仅检测+提醒
@@ -73,7 +74,8 @@ const ZSY_PUB_N_HEX =
 
 // ========================= 存储 =========================
 const K = {
-  token: 'bj10086_token',           // 签到活动 token (UUID)
+  accounts: 'bj10086_accounts',     // 多账号 JSON 数组
+  token: 'bj10086_token',           // 签到活动 token (单账号或多账号用 @/换行 分隔)
   constid: 'bj10086_constid',
   lastSign: 'bj10086_lastSign',     // 最近一次签到成功日期
   pending: 'bj10086_pending',       // 钩子要求尽快跑一次签到
@@ -85,6 +87,207 @@ const K = {
   wlUser: 'bj10086_wlUser',         // userId (来自 loginCheck 响应)
   wlMobile: 'bj10086_wlMobile',     // 脱敏手机号, 形如 138****0000
 };
+
+function splitMultiVal(raw) {
+  if (!raw) return [];
+  return String(raw)
+    .split(/[\r\n@&]+/)
+    .map(s => s.trim())
+    .filter(Boolean);
+}
+
+function makeAccountDefaults(raw) {
+  const a = raw && typeof raw === 'object' ? Object.assign({}, raw) : {};
+  a.mask = String(a.mask || a.wlMobile || '').trim();
+  a.wlMobile = String(a.wlMobile || a.mask || '').trim();
+  a.token = String(a.token || '').trim();
+  a.constid = String(a.constid || '').trim();
+  a.lastSign = String(a.lastSign || '').trim();
+  a.wlToken = String(a.wlToken || '').trim();
+  a.wlTokenTime = Number(a.wlTokenTime || 0) || 0;
+  a.wlPending = String(a.wlPending || '').trim();
+  a.wlUser = String(a.wlUser || '').trim();
+  a.ntfyUrl = String(a.ntfyUrl || '').trim();
+  a.updatedAt = Number(a.updatedAt || 0) || 0;
+  a.id = String(a.id || a.mask || (a.token ? 'tok_' + a.token.slice(0, 8) : (a.wlUser ? 'wl_' + a.wlUser : 'acct_0'))).trim();
+  return a;
+}
+
+function dedupeAccounts(list) {
+  const out = [];
+  for (const item of list || []) {
+    const a = makeAccountDefaults(item);
+    if (!a.token && !a.wlToken && !a.mask && !a.wlUser) continue;
+    const match = out.find(x =>
+      (a.mask && (x.mask === a.mask || x.id === a.mask || x.wlMobile === a.mask)) ||
+      (a.token && x.token === a.token) ||
+      (a.wlUser && x.wlUser === a.wlUser)
+    );
+    if (match) {
+      for (const field of ['mask', 'wlMobile', 'token', 'constid', 'lastSign', 'wlToken', 'wlPending', 'wlUser', 'ntfyUrl']) {
+        if (a[field] && !match[field]) match[field] = a[field];
+        else if (a[field] && a.updatedAt >= match.updatedAt) match[field] = a[field];
+      }
+      if (a.wlTokenTime > match.wlTokenTime) match.wlTokenTime = a.wlTokenTime;
+      if (a.updatedAt > match.updatedAt) match.updatedAt = a.updatedAt;
+      if (match.mask) match.id = match.mask;
+    } else {
+      out.push(a);
+    }
+  }
+  return out;
+}
+
+function loadAccounts() {
+  let list = [];
+  const rawArr = (pget(K.accounts) || '').trim();
+  if (rawArr) {
+    try {
+      const parsed = JSON.parse(rawArr);
+      if (Array.isArray(parsed)) list = parsed.map(makeAccountDefaults);
+    } catch (e) {}
+  }
+
+  const tokens = splitMultiVal(pget(K.token));
+  const constids = splitMultiVal(pget(K.constid));
+  const legacyWlToken = (pget(K.wlToken) || '').trim();
+  const legacyWlTime = Number(pget(K.wlTokenTime) || 0) || 0;
+  const legacyWlPending = (pget(K.wlPending) || '').trim();
+  const legacyWlUser = (pget(K.wlUser) || '').trim();
+  const legacyWlMobile = (pget(K.wlMobile) || '').trim();
+
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i];
+    const cid = constids[i] || (constids.length === 1 ? constids[0] : '');
+    const exists = list.find(a =>
+      a.token === tok ||
+      (tokens.length === 1 && legacyWlMobile && (a.mask === legacyWlMobile || a.id === legacyWlMobile))
+    );
+    if (exists) {
+      if (!exists.token) exists.token = tok;
+      if (cid && !exists.constid) exists.constid = cid;
+      if (tokens.length === 1 && legacyWlToken && !exists.wlToken) {
+        exists.wlToken = legacyWlToken;
+        exists.wlTokenTime = legacyWlTime;
+        exists.wlPending = legacyWlPending || exists.wlPending;
+        exists.wlUser = legacyWlUser || exists.wlUser;
+        exists.wlMobile = legacyWlMobile || exists.wlMobile;
+        exists.mask = exists.mask || legacyWlMobile;
+      }
+    } else {
+      const useMobile = tokens.length === 1 ? legacyWlMobile : '';
+      list.push(makeAccountDefaults({
+        id: useMobile || ('tok_' + tok.slice(0, 8)),
+        mask: useMobile,
+        token: tok,
+        constid: cid,
+        lastSign: tokens.length === 1 ? (pget(K.lastSign) || '') : '',
+        wlToken: tokens.length === 1 ? legacyWlToken : '',
+        wlTokenTime: tokens.length === 1 ? legacyWlTime : 0,
+        wlPending: tokens.length === 1 ? legacyWlPending : '',
+        wlUser: tokens.length === 1 ? legacyWlUser : '',
+        wlMobile: useMobile,
+      }));
+    }
+  }
+
+  if (!tokens.length && (legacyWlToken || legacyWlMobile)) {
+    const exists = list.find(a =>
+      (legacyWlMobile && (a.mask === legacyWlMobile || a.wlMobile === legacyWlMobile)) ||
+      (legacyWlUser && a.wlUser === legacyWlUser)
+    );
+    if (!exists) {
+      list.push(makeAccountDefaults({
+        id: legacyWlMobile || (legacyWlUser ? 'wl_' + legacyWlUser : 'acct_0'),
+        mask: legacyWlMobile,
+        wlToken: legacyWlToken,
+        wlTokenTime: legacyWlTime,
+        wlPending: legacyWlPending,
+        wlUser: legacyWlUser,
+        wlMobile: legacyWlMobile,
+      }));
+    }
+  }
+
+  return dedupeAccounts(list);
+}
+
+function saveAccounts(accounts) {
+  const cleaned = dedupeAccounts(accounts);
+  pset(K.accounts, JSON.stringify(cleaned));
+  if (cleaned.length === 1) {
+    const a = cleaned[0];
+    if (a.token) pset(K.token, a.token);
+    if (a.constid) pset(K.constid, a.constid);
+    if (a.lastSign) pset(K.lastSign, a.lastSign);
+    if (a.wlToken) {
+      pset(K.wlToken, a.wlToken);
+      pset(K.wlTokenTime, a.wlTokenTime || Date.now());
+    }
+    if (a.wlUser) pset(K.wlUser, a.wlUser);
+    if (a.wlMobile) pset(K.wlMobile, a.wlMobile);
+  }
+  return cleaned;
+}
+
+function upsertAccount(patch) {
+  const accounts = loadAccounts();
+  let target = null;
+  if (patch.mask) {
+    target = accounts.find(a => a.mask === patch.mask || a.id === patch.mask || a.wlMobile === patch.mask);
+  }
+  if (!target && patch.token) {
+    target = accounts.find(a => a.token === patch.token);
+  }
+  if (!target && patch.wlUser) {
+    target = accounts.find(a => a.wlUser === patch.wlUser);
+  }
+  if (!target && patch.wlToken) {
+    target = accounts.find(a => a.wlToken === patch.wlToken);
+  }
+  if (!target && patch.onlyConstid && accounts.length > 0) {
+    target = accounts.slice().sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))[0];
+  }
+
+  const isNew = !target;
+  const prevToken = target ? target.token : '';
+  if (!target) {
+    target = makeAccountDefaults({});
+    accounts.push(target);
+  }
+
+  if (patch.mask) {
+    target.mask = patch.mask;
+    target.wlMobile = target.wlMobile || patch.mask;
+  }
+  if (patch.wlMobile) {
+    target.wlMobile = patch.wlMobile;
+    target.mask = target.mask || patch.wlMobile;
+  }
+  if (patch.token) target.token = patch.token;
+  if (patch.constid) target.constid = patch.constid;
+  if (patch.wlToken) target.wlToken = patch.wlToken;
+  if (patch.wlTokenTime) target.wlTokenTime = patch.wlTokenTime;
+  if (patch.wlPending !== undefined) target.wlPending = patch.wlPending;
+  if (patch.wlUser) target.wlUser = patch.wlUser;
+  if (patch.ntfyUrl) target.ntfyUrl = patch.ntfyUrl;
+  target.updatedAt = Date.now();
+  target.id = target.mask || (target.token ? 'tok_' + target.token.slice(0, 8) : (target.wlUser ? 'wl_' + target.wlUser : target.id));
+
+  const saved = saveAccounts(accounts);
+  const finalAcct = saved.find(a =>
+    (target.mask && (a.mask === target.mask || a.id === target.mask)) ||
+    (target.token && a.token === target.token) ||
+    a.id === target.id
+  ) || target;
+
+  return {
+    account: finalAcct,
+    isNew,
+    tokenChanged: Boolean(patch.token && patch.token !== prevToken),
+    total: saved.length,
+  };
+}
 
 function pget(key) {
   try {
@@ -329,13 +532,13 @@ async function bjSignReq(method, path, token, params, extraHeaders) {
   return httpJson(opts);
 }
 
-async function checkinFlow(lines) {
-  const token = pget(K.token);
+async function checkinFlow(lines, account) {
+  const token = (account && account.token) || pget(K.token);
   if (!token) {
     lines.push('❌ 签到: 尚未捕获凭证\n请打开 App → 签到赢好礼 页面(需开着圈X MITM)');
     return;
   }
-  const constid = pget(K.constid) || CONF.constidFallback;
+  const constid = (account && account.constid) || pget(K.constid) || CONF.constidFallback;
 
   // Step A: 查询签到状态与账号信息
   const signInfo = await bjSignReq('POST', '/ActSignIn2023/getSignIn/JT/ActSignIn2023JT', token);
@@ -347,11 +550,18 @@ async function checkinFlow(lines) {
     lines.push('⚠️ 签到查询异常: ' + (signInfo.errmsg || signInfo.message || JSON.stringify(signInfo).slice(0, 100)));
     return;
   }
-  const mask = signInfo.misdnmask || '本机';
+  const mask = signInfo.misdnmask || (account && account.mask) || '本机';
+  if (account && signInfo.misdnmask) {
+    account.mask = signInfo.misdnmask;
+    if (account.id.startsWith('tok_') || account.id.startsWith('acct_')) {
+      account.id = signInfo.misdnmask;
+    }
+  }
 
   // Step B: 每日签到
   if (signInfo.isSignIn) {
     pset(K.lastSign, todayStr());
+    if (account) account.lastSign = todayStr();
     const todayPrizes = (signInfo.signInList || [])
       .map(x => (x.signInDate ? x.signInDate + ':' : '') + (x.signInPrize || ''))
       .filter(Boolean);
@@ -360,10 +570,12 @@ async function checkinFlow(lines) {
     const r = await bjSignReq('POST', '/ActSignIn2023/doPrize/JT/ActSignIn2023JT', token, { type: 'sign', constid });
     if (String(r.result) === '0') {
       pset(K.lastSign, todayStr());
+      if (account) account.lastSign = todayStr();
       const prizes = formatPrizes(r.prizelist);
       lines.push('🎉 签到: 成功 (' + (r.misdnmask || mask) + ')' + (prizes.length ? ' 获得: ' + prizes.join(', ') : ''));
     } else if (String(r.result) === '-114' || /已签/.test(String(r.errmsg || '') + String(r.message || ''))) {
       pset(K.lastSign, todayStr());
+      if (account) account.lastSign = todayStr();
       lines.push('✅ 签到: 今日已签过 (' + mask + ')');
     } else {
       lines.push('⚠️ 签到: ' + (r.errmsg || r.message || '未知响应 ' + JSON.stringify(r).slice(0, 80)) +
@@ -533,15 +745,24 @@ async function wlWaitSmsCode(sinceSec) {
 
 const sleep = ms => new Promise(res => setTimeout(res, ms));
 
+async function humanDelay(minMs, maxMs) {
+  const scale = Number(CONF.delayScale);
+  if (!Number.isFinite(scale) || scale <= 0) return;
+  const ms = Math.round((minMs + Math.random() * Math.max(0, maxMs - minMs)) * scale);
+  if (ms > 0) await sleep(ms);
+}
+
 // 实验性自动领取
-async function wlTryClaim(wlToken, lines) {
+async function wlTryClaim(wlToken, lines, account) {
   const tag = '🧪 网龄自动领取';
   if (!CONF.wl.enabled) return;
-  if (!CONF.ntfyUrl) {
+  const ntfyUrl = ((account && account.ntfyUrl) || '').trim() || CONF.ntfyUrl;
+  if (!ntfyUrl) {
     lines.push(tag + ': 未配置 ntfy 短信主题(BoxJS 键 bj10086_ntfy), 跳过自动领取, 请手动领取');
     return;
   }
-  const userId = pget(K.wlUser), mobile = pget(K.wlMobile);
+  const userId = (account && account.wlUser) || pget(K.wlUser);
+  const mobile = (account && account.wlMobile) || pget(K.wlMobile);
   if (!userId || !mobile) {
     lines.push(tag + ': 缺少 userId/手机号(loginCheck 响应钩子未捕获), 请重新打开一次网龄页');
     return;
@@ -562,7 +783,10 @@ async function wlTryClaim(wlToken, lines) {
   }
 
   // 2. 等 ntfy 短信
+  const savedNtfy = CONF.ntfyUrl;
+  CONF.ntfyUrl = ntfyUrl;
   const code = await wlWaitSmsCode(Math.floor(Date.now() / 1000) - 2);
+  CONF.ntfyUrl = savedNtfy;
   if (!code) {
     lines.push(tag + ': ' + Math.round(CONF.wl.ntfyWaitMs / 1000) + 's 内未收到验证码短信');
     return;
@@ -588,25 +812,27 @@ async function wlTryClaim(wlToken, lines) {
   }
 }
 
-async function wlFlow(lines) {
-  const wlToken = pget(K.wlToken);
-  const t = Number(pget(K.wlTokenTime) || 0);
-  const pending = pget(K.wlPending) === '1';
+async function wlFlow(lines, account) {
+  const wlToken = (account && account.wlToken) || pget(K.wlToken);
+  const t = Number((account && account.wlTokenTime) || pget(K.wlTokenTime) || 0);
+  const pending = ((account && account.wlPending) || pget(K.wlPending)) === '1';
   const fresh = wlToken && (Date.now() - t) < 25 * 60 * 1000; // cookie 实际 30 分钟
   if (!wlToken || (!fresh && !pending)) return; // 无凭证且无待办, 静默
   if (!fresh) {
     lines.push('ℹ️ 网龄: User-Token 已过期(30分钟), 打开 App 网龄页可自动续期');
+    if (account) account.wlPending = '';
     pdel(K.wlPending);
     return;
   }
   try {
-    await wlTryClaim(wlToken, lines);
-    if (pget(K.wlPending) === '1' && !CONF.wl.enabled) {
+    await wlTryClaim(wlToken, lines, account);
+    if (pending && !CONF.wl.enabled) {
       lines.push('ℹ️ 网龄: 已打开页面并登录(自动领取未开启), 请手动领取');
     }
   } catch (e) {
     lines.push('⚠️ 网龄: 流程异常 ' + (e && e.message ? e.message : e));
   }
+  if (account) account.wlPending = '';
   pdel(K.wlPending);
 }
 
@@ -627,15 +853,27 @@ function hookMain() {
       try {
         const j = JSON.parse($response.body);
         const d = j.data || {};
-        if (d.token) {
-          pset(K.wlToken, d.token);
-          pset(K.wlTokenTime, Date.now());
-          console.log('[bj10086] hook: captured wlToken');
+        if (d.token || d.userId || d.maskedMobile) {
+          const res = upsertAccount({
+            mask: d.maskedMobile || '',
+            wlMobile: d.maskedMobile || '',
+            wlUser: d.userId || '',
+            wlToken: d.token || '',
+            wlTokenTime: d.token ? Date.now() : 0,
+            wlPending: '1',
+          });
+          if (res.total <= 1) {
+            if (d.token) {
+              pset(K.wlToken, d.token);
+              pset(K.wlTokenTime, Date.now());
+            }
+            if (d.userId) pset(K.wlUser, d.userId);
+            if (d.maskedMobile) pset(K.wlMobile, d.maskedMobile);
+          }
+          if (d.provinceCode) pset('bj10086_province', d.provinceCode);
+          pset(K.wlPending, '1');
+          console.log('[bj10086] hook: captured wlToken (accounts=' + res.total + ')');
         }
-        if (d.userId) pset(K.wlUser, d.userId);
-        if (d.maskedMobile) pset(K.wlMobile, d.maskedMobile);
-        if (d.provinceCode) pset('bj10086_province', d.provinceCode);
-        pset(K.wlPending, '1');
       } catch (e) {}
       $done({});
       return;
@@ -645,13 +883,16 @@ function hookMain() {
       try {
         const j = JSON.parse($response.body);
         if (j.token && /^[0-9a-f-]{36}$/i.test(j.token)) {
-          const prev = pget(K.token);
-          pset(K.token, j.token);
+          const res = upsertAccount({
+            mask: j.misdnmask || '',
+            token: j.token,
+          });
           pset(K.pending, '1');
-          if (prev !== j.token) {
-            console.log('[bj10086] hook: captured new checkin token (' + (j.misdnmask || '') + ')');
+          if (res.isNew || res.tokenChanged) {
+            console.log('[bj10086] hook: captured new checkin token (' + (j.misdnmask || '') + ', total=' + res.total + ')');
             if (typeof $notify === 'function') {
-              $notify('北京移动凭证', '已更新签到 Token', j.misdnmask || '');
+              const titleSub = '已更新签到 Token' + (res.total > 1 ? ' (共 ' + res.total + ' 个账号)' : '');
+              $notify('北京移动凭证', titleSub, j.misdnmask || '');
             }
           }
         }
@@ -663,24 +904,31 @@ function hookMain() {
     // ---- 请求钩子 ----
     if (/h5\.bj\.10086\.cn\/(ActivityUnifyLogin|ActSignIn2023)/.test(url)) {
       const m = url.match(/[?&]token=([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i);
-      if (m) {
-        if (pget(K.token) !== m[1]) console.log('[bj10086] hook: captured token from request url');
-        pset(K.token, m[1]);
-        pset(K.pending, '1');
-      }
       const c = url.match(/[?&]constid=([^&]+)/);
-      if (c) {
-        const cid = decodeURIComponent(c[1]);
-        if (pget(K.constid) !== cid) console.log('[bj10086] hook: captured constid');
-        pset(K.constid, cid);
+      const cid = c ? decodeURIComponent(c[1]) : '';
+      if (m) {
+        const res = upsertAccount({ token: m[1], constid: cid });
+        if (res.isNew || res.tokenChanged) console.log('[bj10086] hook: captured token from request url (total=' + res.total + ')');
+        pset(K.pending, '1');
+      } else if (cid) {
+        const res = upsertAccount({ constid: cid, onlyConstid: true });
+        if (res.total <= 1) pset(K.constid, cid);
+        console.log('[bj10086] hook: captured constid');
       }
     }
     if (/dev\.coc\.10086\.cn\/coc\/(user\/loginCheck|activities|web6\/ageFeedbackV2)/.test(url)) {
       const ck = getHeader(($request || {}).headers, 'cookie') || '';
       const m = ck.match(/User-Token=([A-Za-z0-9_\-]+)/);
       if (m) {
-        pset(K.wlToken, m[1]);
-        pset(K.wlTokenTime, Date.now());
+        const res = upsertAccount({
+          wlToken: m[1],
+          wlTokenTime: Date.now(),
+          wlPending: /loginCheck|ageFeedbackV2/.test(url) ? '1' : undefined,
+        });
+        if (res.total <= 1) {
+          pset(K.wlToken, m[1]);
+          pset(K.wlTokenTime, Date.now());
+        }
         if (/loginCheck|ageFeedbackV2/.test(url)) pset(K.wlPending, '1');
       }
     }
@@ -692,31 +940,49 @@ function hookMain() {
 async function cronMain() {
   const now = Date.now();
   console.log('[bj10086] cron start ' + todayStr());
+  CONF.ntfyUrl = (pget('bj10086_ntfy') || '').trim() || CONF.ntfyUrl;
   pset(K.lastRun, now);
 
-  const lines = [];
-  try {
-    await checkinFlow(lines);
-  } catch (e) {
-    const msg = '⚠️ 签到: 异常 ' + (e && e.message ? e.message : e);
-    console.log('[bj10086] ' + msg);
-    lines.push(msg);
-  }
-  try {
-    await wlFlow(lines);
-  } catch (e) {
-    const msg = '⚠️ 网龄: 异常 ' + (e && e.message ? e.message : e);
-    console.log('[bj10086] ' + msg);
-    lines.push(msg);
+  const accounts = loadAccounts();
+  const blocks = [];
+
+  if (accounts.length === 0) {
+    blocks.push('❌ 签到: 尚未捕获凭证\n请打开 App → 签到赢好礼 页面(需开着圈X MITM)');
+  } else {
+    for (let i = 0; i < accounts.length; i++) {
+      if (i > 0) await humanDelay(1500, 2500);
+      const acct = accounts[i];
+      const acctLines = [];
+      if (accounts.length > 1) {
+        acctLines.push('━━ [' + (i + 1) + '/' + accounts.length + '] 📱 ' + (acct.mask || acct.id) + ' ━━');
+      }
+      try {
+        await checkinFlow(acctLines, acct);
+      } catch (e) {
+        const msg = '⚠️ 签到: 异常 ' + (e && e.message ? e.message : e);
+        console.log('[bj10086] ' + msg);
+        acctLines.push(msg);
+      }
+      try {
+        await wlFlow(acctLines, acct);
+      } catch (e) {
+        const msg = '⚠️ 网龄: 异常 ' + (e && e.message ? e.message : e);
+        console.log('[bj10086] ' + msg);
+        acctLines.push(msg);
+      }
+      blocks.push(acctLines.join('\n——\n'));
+    }
+    saveAccounts(accounts);
   }
 
   pdel(K.pending);
   pset(K.lastDaily, todayStr());
 
-  const summary = lines.join('\n——\n');
+  const summary = blocks.join('\n\n');
   console.log('[bj10086] cron done:\n' + summary);
-  if (lines.length && typeof $notify === 'function') {
-    $notify('中国移动 任务', todayStr(), summary);
+  if (blocks.length && typeof $notify === 'function') {
+    const title = '中国移动 任务' + (accounts.length > 1 ? ' (' + accounts.length + '账号)' : '');
+    $notify(title, todayStr(), summary);
   }
   $done();
 }
@@ -737,6 +1003,7 @@ if ((typeof $request !== 'undefined' && $request) || (typeof $response !== 'unde
 // 供本地 Node 测试使用
 if (typeof module !== 'undefined') {
   module.exports = {
+    CONF,
     b64encode,
     aesEcbEncrypt,
     rsaEncryptPkcs1,
@@ -747,6 +1014,8 @@ if (typeof module !== 'undefined') {
     ZSY_RSA_N,
     pget,
     pset,
+    loadAccounts,
+    saveAccounts,
     checkinFlow,
     hookMain,
     cronMain,

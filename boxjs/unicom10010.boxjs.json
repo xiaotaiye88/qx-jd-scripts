@@ -11,11 +11,12 @@
       "desc": "每日签到、月签有礼、签到页浏览任务及通通乡村全自动脚本。开启重写打开一次联通 App 即可自动抓取 Cookie 与续期凭证。",
       "icon": "https://raw.githubusercontent.com/Orz-3/mini/master/Color/10010.png",
       "repo": "https://github.com/xiaotaiye88/qx-jd-scripts",
-      "script": "https://raw.githubusercontent.com/xiaotaiye88/qx-jd-scripts/master/unicom10010.js?v=v20261209b",
+      "script": "https://raw.githubusercontent.com/xiaotaiye88/qx-jd-scripts/master/unicom10010.js?v=v20261209f",
       "keys": [
         "unicom10010_do_tasks",
         "unicom10010_do_ttvillage",
         "unicom10010_tt_charge",
+        "unicom10010_accounts",
         "unicom10010_cookie"
       ],
       "settings": [
@@ -41,9 +42,17 @@
           "val": true
         },
         {
+          "id": "unicom10010_accounts",
+          "name": "联通多账号列表（JSON，自动累积）",
+          "desc": "在联通 App 切换不同手机号打开签到页即可自动累加保存，含各自自动续期凭证。",
+          "type": "textarea",
+          "autoGrow": true,
+          "val": ""
+        },
+        {
           "id": "unicom10010_cookie",
-          "name": "联通 Cookie（自动抓取）",
-          "desc": "由 rewrite 钩子自动写入，通常无需手动填写。",
+          "name": "联通 Cookie（支持 @/换行 填多个）",
+          "desc": "由 rewrite 钩子自动写入，也可手动用 @ 或换行分隔多个账号的 Cookie。",
           "type": "textarea",
           "autoGrow": true,
           "val": ""

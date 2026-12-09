@@ -453,9 +453,9 @@ def load_dotenv_if_present(env_path: Path | None = None) -> None:
 
 
 def split_tokens(raw: str) -> list[str]:
-    """Split multi-account tokens separated by '&' or newlines."""
+    """Split multi-account tokens separated by '@', '&' or newlines."""
     tokens: list[str] = []
-    for part in raw.replace("\n", "&").split("&"):
+    for part in raw.replace("\r", "\n").replace("\n", "&").replace("@", "&").split("&"):
         t = part.strip()
         if t and t != "your-user-token-uuid-here":
             tokens.append(t)
