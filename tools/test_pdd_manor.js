@@ -1,0 +1,256 @@
+'use strict';
+
+const assert = require('assert');
+
+const store = {};
+const notifications = [];
+
+global.$prefs = {
+  valueForKey: (k) => (Object.prototype.hasOwnProperty.call(store, k) ? store[k] : null),
+  setValueForKey: (v, k) => {
+    store[k] = String(v);
+    return true;
+  },
+};
+global.$notify = (title, sub, body) => {
+  notifications.push({ title, sub, body });
+};
+global.$done = () => {};
+
+const pdd = require('../pdd_manor.js');
+
+function testExtractRawDataWithBracesInStrings() {
+  const html =
+    '<html><body><script>window.rawData = {"globalStore":{"playerInfo":{"user_manor_info":' +
+    '{"uid":123456,"tubetoken":"tube_init","water_amount":1500,"desc":"a } b { \\"c\\""}}},' +
+    '"extra":true};console.log("ok");</script></body></html>';
+  const parsed = pdd.extractRawData(html);
+  assert.ok(parsed, 'rawData should parse cleanly');
+  const umi = parsed.globalStore.playerInfo.user_manor_info;
+  assert.strictEqual(umi.tubetoken, 'tube_init');
+  assert.strictEqual(umi.water_amount, 1500);
+  assert.strictEqual(umi.desc, 'a } b { "c"');
+  console.log('[PASS] extractRawData handles braces/escapes inside strings and trailing JS');
+}
+
+function testHookCapture() {
+  for (const k of Object.keys(store)) delete store[k];
+  notifications.length = 0;
+
+  const longAnti = 'A'.repeat(120);
+  global.$request = {
+    url: 'https://mobile.yangkeduo.com/proxy/api/api/manor/water/cost',
+    headers: {
+      'User-Agent': 'WeChatMiniApp-UA',
+      'anti-token': longAnti,
+      Cookie: 'PDDAccessToken=pdd_tok_abc; pdd_user_id=998877; api_uid=api123',
+    },
+  };
+  pdd.hookMain();
+  assert.strictEqual(pdd.extractCookieVal(store.pdd_manor_cookie, 'PDDAccessToken'), 'pdd_tok_abc');
+  assert.strictEqual(store.pdd_manor_anti_token, longAnti);
+  assert.strictEqual(store.pdd_manor_ua, 'WeChatMiniApp-UA');
+  assert.strictEqual(store.ddgyck, 'pdd_tok_abc');
+  assert.strictEqual(notifications.length, 1);
+
+  delete global.$request;
+  console.log('[PASS] hookMain captures Cookie, anti-token, UA, and syncs ddgyck');
+}
+
+async function testCronMainFullFlow() {
+  for (const k of Object.keys(store)) delete store[k];
+  notifications.length = 0;
+
+  store.pdd_manor_cookie = 'PDDAccessToken=pdd_tok_abc; pdd_user_id=998877';
+  store.pdd_manor_anti_token = 'A'.repeat(120);
+  store.pdd_manor_water_times = '3';
+  store.pdd_manor_water_amount = '100';
+  store.pdd_manor_min_water = '200';
+  store.pdd_manor_steal_water = 'true';
+  store.pdd_manor_claim_missions = 'true';
+
+  const nowSec = (() => {
+    const d = new Date();
+    return d.getHours() * 3600 + d.getMinutes() * 60 + d.getSeconds();
+  })();
+
+  let waterCount = 0;
+  let doneCalled = false;
+  global.$done = () => { doneCalled = true; };
+
+  global.$task = {
+    fetch: async ({ url, headers, body }) => {
+      if (url.includes('/garden_index_lz_0.html')) {
+        const raw = {
+          globalStore: {
+            playerInfo: {
+              user_manor_info: {
+                uid: 998877,
+                tubetoken: 'tube_ssr_1',
+                water_amount: 1000,
+                product: { level: 5, level_own_amount: 1600, level_amount: 2000 },
+                water_bucket_vo: { bucket_water_amount: 500 },
+                mission_list: {
+                  37265: {
+                    finished_count: 0,
+                    max_count: 3,
+                    periodList: [{ start: Math.max(0, nowSec - 60), end: nowSec + 60 }],
+                  },
+                },
+              },
+            },
+          },
+        };
+        return {
+          headers: { 'Set-Cookie': 'api_uid=new_uid; Path=/' },
+          body: `<script>window.rawData = ${JSON.stringify(raw)};</script>`,
+        };
+      }
+
+      const parsedBody = JSON.parse(body || '{}');
+      assert.strictEqual(headers['anti-token'], 'A'.repeat(120), 'anti-token missing');
+
+      if (url.includes('/manor/mission/complete')) {
+        if (parsedBody.mission_type === 37265) {
+          assert.strictEqual(parsedBody.tubetoken, 'tube_ssr_1');
+          return {
+            headers: {},
+            body: JSON.stringify({ result: true, reward_amount: 25, water_amount: 1025, tubetoken: 'tube_meal_2' }),
+          };
+        }
+        assert.strictEqual(parsedBody.mission_type, 38185);
+        return {
+          headers: {},
+          body: JSON.stringify({ result: true, reward_amount: 60, water_amount: 1105, tubetoken: 'tube_mission_4' }),
+        };
+      }
+      if (url.includes('/manor/common/water/gain')) {
+        assert.strictEqual(parsedBody.tubetoken, 'tube_meal_2');
+        return {
+          headers: {},
+          body: JSON.stringify({
+            success: true,
+            reward_list: [{ reward_amount: 20 }],
+            water_amount: 1045,
+            tubetoken: 'tube_gain_3',
+          }),
+        };
+      }
+      if (url.includes('/manor/mission/list')) {
+        return {
+          headers: {},
+          body: JSON.stringify({
+            water_amount: 1045,
+            activity_vo_map: {
+              201763: {
+                mission_list: {
+                  38185: { finished_count: 1, drawed_count: 0 },
+                  38187: { finished_count: 0, drawed_count: 0 },
+                },
+              },
+            },
+          }),
+        };
+      }
+      if (url.includes('/manor-query/friend/list/page')) {
+        return {
+          headers: {},
+          body: JSON.stringify({
+            friend_list: [
+              { uid: 111111, steal_water_status: { status: 2 } },
+              { uid: 222222, steal_water_status: { status: 1 } },
+            ],
+          }),
+        };
+      }
+      if (url.includes('/manor/steal/water')) {
+        assert.strictEqual(parsedBody.friend_uid, 111111);
+        return {
+          headers: {},
+          body: JSON.stringify({
+            steal_amount: 15,
+            water_amount: 1120,
+            left_can_steal_count: 0,
+            tubetoken: 'tube_steal_5',
+          }),
+        };
+      }
+      if (url.includes('/manor/water/cost')) {
+        waterCount++;
+        const nextWater = 1120 - waterCount * 100;
+        return {
+          headers: {},
+          body: JSON.stringify({
+            now_water_amount: nextWater,
+            tubetoken: `tube_water_${waterCount}`,
+            product: { level: 5, level_own_amount: 1600 + waterCount * 100, level_amount: 2000 },
+          }),
+        };
+      }
+      throw new Error('Unexpected URL: ' + url);
+    },
+  };
+
+  await pdd.cronMain();
+  assert.ok(doneCalled, '$done() not called');
+  assert.strictEqual(waterCount, 3, 'Should water 3 times');
+  assert.strictEqual(store.pdd_manor_tubetoken, 'tube_water_3', 'tubetoken should rotate');
+  assert.strictEqual(notifications.length, 1);
+  const msg = notifications[0].body;
+  assert.ok(msg.includes('三餐领水: +25g'), 'Missing meal water');
+  assert.ok(msg.includes('滴水壶: +20g'), 'Missing bucket gain');
+  assert.ok(msg.includes('达标任务: 领取 1 项 (+60g)'), 'Missing mission reward');
+  assert.ok(msg.includes('好友偷水: 1 位 (+15g)'), 'Missing steal water');
+  assert.ok(msg.includes('浇水: 3 次 (共 300g)'), 'Missing watering');
+  assert.ok(msg.includes('结余水滴: 820g'), 'Missing final water balance');
+  console.log('[PASS] cronMain executes full SSR -> meal -> bucket -> missions -> steal -> water with tubetoken rotation');
+}
+
+async function testRiskControlTransparency() {
+  for (const k of Object.keys(store)) delete store[k];
+  notifications.length = 0;
+
+  store.pdd_manor_cookie = 'PDDAccessToken=pdd_tok_abc';
+  store.pdd_manor_water_times = '1';
+  store.pdd_manor_steal_water = 'false';
+  store.pdd_manor_claim_missions = 'false';
+
+  global.$task = {
+    fetch: async ({ url }) => {
+      if (url.includes('/garden_index_lz_0.html')) {
+        const raw = {
+          globalStore: {
+            playerInfo: {
+              user_manor_info: {
+                uid: 998877,
+                tubetoken: 'tube_1',
+                water_amount: 500,
+                product: { level: 5, level_own_amount: 100, level_amount: 2000 },
+              },
+            },
+          },
+        };
+        return { headers: {}, body: `<script>window.rawData = ${JSON.stringify(raw)};</script>` };
+      }
+      if (url.includes('/manor/water/cost')) {
+        return { headers: {}, body: JSON.stringify({ error_code: 54001, error_msg: '操作频繁，请稍后再试' }) };
+      }
+      throw new Error('Unexpected URL: ' + url);
+    },
+  };
+
+  await pdd.cronMain();
+  assert.strictEqual(notifications.length, 1);
+  assert.ok(notifications[0].body.includes('浇水受阻: 操作频繁，请稍后再试'));
+  console.log('[PASS] Risk-control errors are surfaced transparently');
+}
+
+(async () => {
+  testExtractRawDataWithBracesInStrings();
+  testHookCapture();
+  await testCronMainFullFlow();
+  await testRiskControlTransparency();
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
