@@ -192,8 +192,8 @@ class PddManorClient:
                     elif r.get("error_msg") or r.get("error_code"):
                         report["actions"].append(f"三餐领水失败: {r.get('error_msg') or r.get('error_code')}")
 
-            bucket = info.get("water_bucket_vo") or {}
-            if int(bucket.get("bucket_water_amount") or 0) > 0:
+            act200263 = (info.get("activity_vo_map") or {}).get("200263") or {}
+            if int(act200263.get("status") or 0) == 1:
                 gr = self.manor_post(
                     "/manor/common/water/gain",
                     {
@@ -207,9 +207,9 @@ class PddManorClient:
                     gained = sum(int(x.get("reward_amount") or 0) for x in (gr.get("reward_list") or []))
                     if gr.get("water_amount") is not None:
                         water = int(gr["water_amount"])
-                    report["actions"].append(f"滴水壶 +{gained}g")
+                    report["actions"].append(f"气泡领水 +{gained}g")
                 elif gr.get("error_msg") or gr.get("error_code"):
-                    report["actions"].append(f"滴水壶失败: {gr.get('error_msg') or gr.get('error_code')}")
+                    report["actions"].append(f"气泡领水失败: {gr.get('error_msg') or gr.get('error_code')}")
 
             ml_res = self.manor_post(
                 "/manor/mission/list",
@@ -302,7 +302,11 @@ class PddManorClient:
 
         report["final_water"] = water
         report["level"] = product.get("level")
-        report["progress"] = f"{product.get('level_own_amount', 0)}/{product.get('level_amount', 0)}"
+        hv = product.get("limited_time_harvesting_period_vo") or {}
+        if float(hv.get("target_weight") or 0) > 0:
+            report["progress"] = f"果重 {float(hv.get('current_weight') or 0):.2f}/{hv.get('target_weight')}斤"
+        else:
+            report["progress"] = f"{product.get('level_own_amount', 0)}/{product.get('level_amount', 0)}"
         return report
 
 

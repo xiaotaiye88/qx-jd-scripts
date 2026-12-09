@@ -309,8 +309,8 @@ async function runManorFlows(state, lines) {
       }
     }
 
-    const bucket = info.water_bucket_vo || {};
-    if (Number(bucket.bucket_water_amount || 0) > 0) {
+    const act200263 = info.activity_vo_map && info.activity_vo_map['200263'];
+    if (act200263 && Number(act200263.status) === 1) {
       try {
         const gainRes = await manorPost('/manor/common/water/gain', {
           fun_id: 'wechat_app_home',
@@ -323,12 +323,12 @@ async function runManorFlows(state, lines) {
             state.waterAmount = Number(gainRes.water_amount);
           }
           const gained = (gainRes.reward_list || []).reduce((acc, r) => acc + Number(r.reward_amount || 0), 0);
-          lines.push('💧 滴水壶: +' + gained + 'g');
+          lines.push('💧 气泡领水: +' + gained + 'g');
         } else if (gainRes.error_msg || gainRes.error_code) {
-          lines.push('⚠️ 滴水壶: ' + (gainRes.error_msg || gainRes.error_code));
+          lines.push('⚠️ 气泡领水: ' + (gainRes.error_msg || gainRes.error_code));
         }
       } catch (e) {
-        lines.push('⚠️ 滴水壶异常: ' + (e && e.message ? e.message : e));
+        lines.push('⚠️ 气泡领水异常: ' + (e && e.message ? e.message : e));
       }
     }
 
@@ -469,9 +469,15 @@ async function runManorFlows(state, lines) {
       ')，请在微信小程序重新打开多多果园并点一次浇水，捕获完整 Cookie 与风控头后重试'
     );
   }
-  const lvInfo = product && product.level !== undefined
-    ? 'Lv.' + product.level + ' (' + (product.level_own_amount || 0) + '/' + (product.level_amount || 0) + ')'
-    : '';
+  let lvInfo = '';
+  if (product && product.level !== undefined) {
+    const harvestVo = product.limited_time_harvesting_period_vo;
+    if (harvestVo && Number(harvestVo.target_weight || 0) > 0) {
+      lvInfo = 'Lv.' + product.level + ' (果重 ' + Number(harvestVo.current_weight || 0).toFixed(2) + '/' + Number(harvestVo.target_weight) + '斤)';
+    } else {
+      lvInfo = 'Lv.' + product.level + ' (' + (product.level_own_amount || 0) + '/' + (product.level_amount || 0) + ')';
+    }
+  }
   lines.push('🌱 结余水滴: ' + state.waterAmount + 'g' + (lvInfo ? ' | 进度: ' + lvInfo : ''));
 }
 

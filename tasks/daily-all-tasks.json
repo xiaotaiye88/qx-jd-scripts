@@ -5,6 +5,6 @@
     "task": [
         "0 9 * * * https://raw.githubusercontent.com/xiaotaiye88/qx-jd-scripts/master/bj10086.js?v=v20261209, tag=移动签到, img-url=https://raw.githubusercontent.com/Orz-3/mini/master/Color/10086.png, enabled=true",
         "15 8 * * * https://raw.githubusercontent.com/xiaotaiye88/qx-jd-scripts/master/unicom10010.js?v=v20261209b, tag=联通签到与通通乡村, img-url=https://raw.githubusercontent.com/Orz-3/mini/master/Color/10010.png, enabled=true",
-        "30 7,12,19 * * * https://raw.githubusercontent.com/xiaotaiye88/qx-jd-scripts/master/pdd_manor.js?v=v20261209c, tag=拼多多果园(自研), img-url=https://raw.githubusercontent.com/58xinian/icon/master/jingxi.png, enabled=true"
+        "30 7,12,19 * * * https://raw.githubusercontent.com/xiaotaiye88/qx-jd-scripts/master/pdd_manor.js?v=v20261209d, tag=拼多多果园(自研), img-url=https://raw.githubusercontent.com/58xinian/icon/master/jingxi.png, enabled=true"
     ]
 }

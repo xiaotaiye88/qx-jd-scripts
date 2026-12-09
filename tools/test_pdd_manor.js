@@ -89,7 +89,7 @@ async function testCronMainFullFlow() {
                 tubetoken: 'tube_ssr_1',
                 water_amount: 1000,
                 product: { level: 5, level_own_amount: 1600, level_amount: 2000 },
-                water_bucket_vo: { bucket_water_amount: 500 },
+                activity_vo_map: { 200263: { activity_id: 200263, status: 1 } },
                 mission_list: {
                   37265: {
                     finished_count: 0,
@@ -200,7 +200,7 @@ async function testCronMainFullFlow() {
   assert.strictEqual(notifications.length, 1);
   const msg = notifications[0].body;
   assert.ok(msg.includes('三餐领水: +25g'), 'Missing meal water');
-  assert.ok(msg.includes('滴水壶: +20g'), 'Missing bucket gain');
+  assert.ok(msg.includes('气泡领水: +20g'), 'Missing bubble water gain');
   assert.ok(msg.includes('达标任务: 领取 1 项 (+60g)'), 'Missing mission reward');
   assert.ok(msg.includes('好友偷水: 1 位 (+15g)'), 'Missing steal water');
   assert.ok(msg.includes('浇水: 3 次 (共 300g)'), 'Missing watering');
@@ -321,8 +321,13 @@ async function testNullWaterAmountDoesNotZeroBalance() {
                 uid: 42730001,
                 tubetoken: 'tube_7425',
                 water_amount: 7425,
-                product: { level: 5, level_own_amount: 1900, level_amount: 2000 },
-                water_bucket_vo: { bucket_water_amount: 300 },
+                product: {
+                  level: 5,
+                  level_own_amount: 1900,
+                  level_amount: 2000,
+                  limited_time_harvesting_period_vo: { current_weight: 0.67, target_weight: 3.0 },
+                },
+                activity_vo_map: { 200263: { activity_id: 200263, status: 1 } },
                 mission_list: {
                   37265: {
                     finished_count: 0,
@@ -359,7 +364,12 @@ async function testNullWaterAmountDoesNotZeroBalance() {
           headers: {},
           body: JSON.stringify({
             now_water_amount: 7325,
-            product: { level: 5, level_own_amount: 2000, level_amount: 2000 },
+            product: {
+              level: 5,
+              level_own_amount: 1900,
+              level_amount: 2000,
+              limited_time_harvesting_period_vo: { current_weight: 0.7, target_weight: 3.0 },
+            },
           }),
         };
       }
@@ -374,9 +384,54 @@ async function testNullWaterAmountDoesNotZeroBalance() {
   assert.ok(body.includes('⚠️ 三餐领水: 当前用户状态异常，请稍后重试'), 'Should surface meal error instead of +0g');
   assert.ok(!body.includes('🍚 三餐领水: +0g'), 'Must not falsely claim +0g on failure');
   assert.ok(body.includes('🚿 浇水: 1 次 (共 100g)'), 'Should execute watering using 7425g balance');
-  assert.ok(body.includes('结余水滴: 7325g'), 'Final balance should be 7325g');
+  assert.ok(body.includes('结余水滴: 7325g | 进度: Lv.5 (果重 0.70/3斤)'), 'Final balance/harvest weight should match');
   assert.ok(body.includes('💡 提示: 当前仅保存了部分凭证'), 'Should emit partial credential diagnostic hint');
-  console.log('[PASS] null water_amount does not zero balance and diagnostic hint works');
+  console.log('[PASS] null water_amount does not zero balance, harvest weight and hint work');
+}
+
+async function testSkip200263WhenInactive() {
+  for (const k of Object.keys(store)) delete store[k];
+  notifications.length = 0;
+
+  store.pdd_manor_cookie = 'PDDAccessToken=tok; pdd_user_id=998877; api_uid=1; _nano_fp=2; pdd_vds=3';
+  store.pdd_manor_anti_token = 'C'.repeat(120);
+  store.pdd_manor_water_times = '0';
+  store.pdd_manor_steal_water = 'false';
+  store.pdd_manor_claim_missions = 'true';
+
+  global.$task = {
+    fetch: async ({ url }) => {
+      if (url.includes('/garden_index_lz_0.html')) {
+        const raw = {
+          globalStore: {
+            playerInfo: {
+              user_manor_info: {
+                uid: 998877,
+                tubetoken: 'tube_1',
+                water_amount: 500,
+                water_bucket_vo: { bucket_water_amount: 50000 },
+                activity_vo_map: { 200263: { activity_id: 200263, status: 2 } },
+                product: { level: 5, level_own_amount: 100, level_amount: 2000 },
+              },
+            },
+          },
+        };
+        return { headers: {}, body: `<script>window.rawData = ${JSON.stringify(raw)};</script>` };
+      }
+      if (url.includes('/manor/common/water/gain')) {
+        throw new Error('Should NOT call /manor/common/water/gain when 200263 status != 1');
+      }
+      if (url.includes('/manor/mission/list')) {
+        return { headers: {}, body: JSON.stringify({ mission_list: {} }) };
+      }
+      throw new Error('Unexpected URL: ' + url);
+    },
+  };
+
+  await pdd.cronMain();
+  assert.strictEqual(notifications.length, 1);
+  assert.ok(!notifications[0].body.includes('气泡领水'), 'Should not invoke or log 200263 when status != 1');
+  console.log('[PASS] Skips /manor/common/water/gain when activity 200263 status != 1');
 }
 
 function testHookUpgradesHydratedCookie() {
@@ -411,6 +466,7 @@ function testHookUpgradesHydratedCookie() {
   await testRiskControlTransparency();
   await testHeaderOnlyCaptureAndFallback();
   await testNullWaterAmountDoesNotZeroBalance();
+  await testSkip200263WhenInactive();
   testHookUpgradesHydratedCookie();
 })().catch((err) => {
   console.error(err);
