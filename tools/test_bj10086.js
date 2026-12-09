@@ -205,12 +205,58 @@ async function testCheckinFlowEndToEnd() {
   console.log('[PASS] checkinFlow end-to-end executes all 6 reward stages cleanly');
 }
 
+async function testCronMainAlwaysRuns() {
+  for (const k of Object.keys(store)) delete store[k];
+  notifications.length = 0;
+
+  const d = new Date();
+  const today = d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+
+  store.bj10086_token = '11111111-2222-3333-4444-555555555555';
+  store.bj10086_pending = '';
+  store.bj10086_lastDaily = today;
+  store.bj10086_lastRun = String(Date.now());
+
+  let fetchCalls = 0;
+  let doneCalled = false;
+  global.$done = () => { doneCalled = true; };
+  global.$task = {
+    fetch: async ({ url }) => {
+      fetchCalls++;
+      if (url.includes('/ActSignIn2023/getSignIn/')) {
+        return {
+          body: JSON.stringify({
+            result: 0,
+            isSignIn: true,
+            misdnmask: '138****0000',
+            signInList: [{ signInDate: today, signInPrize: '50MB流量' }],
+          }),
+        };
+      }
+      if (url.includes('/zsy/getActivityMain/')) return { body: JSON.stringify({ result: 0, remainNum: 0 }) };
+      if (url.includes('/queryTjlb7DayInfo/')) return { body: JSON.stringify({ result: 0, lb7DayList: [] }) };
+      if (url.includes('/queryTjlbInfo/')) return { body: JSON.stringify({ result: 0, signFullStatus: 0 }) };
+      if (url.includes('/ContinuousSignIn/getActivityMain/')) return { body: JSON.stringify({ result: 0, list: [] }) };
+      if (url.includes('/ActSignintoflip/queryStatus/')) return { body: JSON.stringify({ result: 0, count: 0 }) };
+      throw new Error('Unexpected URL: ' + url);
+    },
+  };
+
+  await bj.cronMain();
+  assert.ok(fetchCalls >= 1, 'cronMain silently skipped without calling checkinFlow');
+  assert.ok(doneCalled, 'cronMain did not call $done()');
+  assert.strictEqual(notifications.length, 1, 'cronMain did not emit notification');
+  assert.ok(notifications[0].body.includes('今日已完成'), 'Missing checkin status in notification');
+  console.log('[PASS] cronMain always runs even when lastDaily=today and lastRun=now');
+}
+
 (async () => {
   testPrefsCompatibility();
   testZsyCryptoCrossVerify();
   testCocEncryptRegression();
   testHookCapture();
   await testCheckinFlowEndToEnd();
+  await testCronMainAlwaysRuns();
 })().catch((err) => {
   console.error(err);
   process.exit(1);

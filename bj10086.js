@@ -627,7 +627,11 @@ function hookMain() {
       try {
         const j = JSON.parse($response.body);
         const d = j.data || {};
-        if (d.token) { pset(K.wlToken, d.token); pset(K.wlTokenTime, Date.now()); }
+        if (d.token) {
+          pset(K.wlToken, d.token);
+          pset(K.wlTokenTime, Date.now());
+          console.log('[bj10086] hook: captured wlToken');
+        }
         if (d.userId) pset(K.wlUser, d.userId);
         if (d.maskedMobile) pset(K.wlMobile, d.maskedMobile);
         if (d.provinceCode) pset('bj10086_province', d.provinceCode);
@@ -644,8 +648,11 @@ function hookMain() {
           const prev = pget(K.token);
           pset(K.token, j.token);
           pset(K.pending, '1');
-          if (prev !== j.token && typeof $notify === 'function') {
-            $notify('北京移动凭证', '已更新签到 Token', j.misdnmask || '');
+          if (prev !== j.token) {
+            console.log('[bj10086] hook: captured new checkin token (' + (j.misdnmask || '') + ')');
+            if (typeof $notify === 'function') {
+              $notify('北京移动凭证', '已更新签到 Token', j.misdnmask || '');
+            }
           }
         }
       } catch (e) {}
@@ -656,9 +663,17 @@ function hookMain() {
     // ---- 请求钩子 ----
     if (/h5\.bj\.10086\.cn\/(ActivityUnifyLogin|ActSignIn2023)/.test(url)) {
       const m = url.match(/[?&]token=([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i);
-      if (m) { pset(K.token, m[1]); pset(K.pending, '1'); }
+      if (m) {
+        if (pget(K.token) !== m[1]) console.log('[bj10086] hook: captured token from request url');
+        pset(K.token, m[1]);
+        pset(K.pending, '1');
+      }
       const c = url.match(/[?&]constid=([^&]+)/);
-      if (c) pset(K.constid, decodeURIComponent(c[1]));
+      if (c) {
+        const cid = decodeURIComponent(c[1]);
+        if (pget(K.constid) !== cid) console.log('[bj10086] hook: captured constid');
+        pset(K.constid, cid);
+      }
     }
     if (/dev\.coc\.10086\.cn\/coc\/(user\/loginCheck|activities|web6\/ageFeedbackV2)/.test(url)) {
       const ck = getHeader(($request || {}).headers, 'cookie') || '';
@@ -676,23 +691,32 @@ function hookMain() {
 // ========================= 定时任务模式 =========================
 async function cronMain() {
   const now = Date.now();
-  const pending = pget(K.pending) === '1' || pget(K.wlPending) === '1';
-
-  // 同一时刻多个 task 行触发时只跑一次(有 pending 标记则不受限)
-  if (!pending && now - Number(pget(K.lastRun) || 0) < 5 * 60 * 1000) { $done(); return; }
-  const dailyDue = new Date().getHours() >= 9 && pget(K.lastDaily) !== todayStr();
-  if (!pending && !dailyDue) { pset(K.lastRun, now); $done(); return; }
+  console.log('[bj10086] cron start ' + todayStr());
   pset(K.lastRun, now);
 
   const lines = [];
-  try { await checkinFlow(lines); } catch (e) { lines.push('⚠️ 签到: 异常 ' + (e && e.message ? e.message : e)); }
-  try { await wlFlow(lines); } catch (e) { lines.push('⚠️ 网龄: 异常 ' + (e && e.message ? e.message : e)); }
+  try {
+    await checkinFlow(lines);
+  } catch (e) {
+    const msg = '⚠️ 签到: 异常 ' + (e && e.message ? e.message : e);
+    console.log('[bj10086] ' + msg);
+    lines.push(msg);
+  }
+  try {
+    await wlFlow(lines);
+  } catch (e) {
+    const msg = '⚠️ 网龄: 异常 ' + (e && e.message ? e.message : e);
+    console.log('[bj10086] ' + msg);
+    lines.push(msg);
+  }
 
   pdel(K.pending);
-  if (dailyDue) pset(K.lastDaily, todayStr());
+  pset(K.lastDaily, todayStr());
 
-  if (lines.length) {
-    $notify('中国移动 任务', todayStr(), lines.join('\n——\n'));
+  const summary = lines.join('\n——\n');
+  console.log('[bj10086] cron done:\n' + summary);
+  if (lines.length && typeof $notify === 'function') {
+    $notify('中国移动 任务', todayStr(), summary);
   }
   $done();
 }
@@ -701,7 +725,13 @@ async function cronMain() {
 if ((typeof $request !== 'undefined' && $request) || (typeof $response !== 'undefined' && $response)) {
   hookMain();
 } else if (typeof $prefs !== 'undefined' && typeof $task !== 'undefined') {
-  cronMain();
+  cronMain().catch(e => {
+    console.log('[bj10086] fatal: ' + (e && e.stack ? e.stack : e));
+    if (typeof $notify === 'function') {
+      $notify('中国移动 任务', '执行异常', String(e && e.message ? e.message : e));
+    }
+    $done();
+  });
 }
 
 // 供本地 Node 测试使用
