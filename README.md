@@ -12,6 +12,7 @@
 | 极氪签到 | rewrite + task | 打开极氪 App 自动抓取 Token 存 BoxJs，每天定时签到 + 领任务奖励 + 收集能量球。签名算法由 H5 前端 JS 逆向验证（SHA1），见 [zeekr_checkin.README.md](zeekr_checkin.README.md) |
 | 京东试用领京豆 | task 定时任务 | 京东App「1分购/试用」频道页"领京豆"任务**全自动**领取（内嵌京东官方 h5st 5.3 lite SDK 逆向复刻签名，`qryH5BabelFloors` 查任务 + `common_do_task` 领取；Cookie 支持从青龙 JD_COOKIE 读取），见 [jd_trial_bean.README.md](jd_trial_bean.README.md) |
 | 北京移动签到+网龄 | rewrite + task | 打开移动 App 自动抓凭证，每天定时签到；网龄成长计划检测当月 1GB 流量包，未领可全自动领取（短信验证码走 ntfy 读取，AES+RSA 加密接口由抓包逆向复刻），见 [bj10086.README.md](bj10086.README.md) |
+| 中国联通签到+通通乡村 | rewrite + task | 打开联通 App 自动抓 Cookie 与 `onLine` 续期凭证，每天定时完成每日签到、月签礼、浏览任务及通通乡村（SSO 自动登录/签到/垃圾分类/任务/收球/充能收获），见 [unicom10010.README.md](unicom10010.README.md) |
 
 ## 快速开始
 

@@ -1,0 +1,54 @@
+{
+  "id": "unicom10010",
+  "name": "中国联通签到",
+  "author": "@xiaotaiye88",
+  "icon": "https://raw.githubusercontent.com/Orz-3/mini/master/Color/10010.png",
+  "repo": "https://github.com/xiaotaiye88/qx-jd-scripts",
+  "apps": [
+    {
+      "id": "unicom10010_main",
+      "name": "联通签到 + 通通乡村",
+      "desc": "每日签到、月签有礼、签到页浏览任务及通通乡村全自动脚本。开启重写打开一次联通 App 即可自动抓取 Cookie 与续期凭证。",
+      "icon": "https://raw.githubusercontent.com/Orz-3/mini/master/Color/10010.png",
+      "repo": "https://github.com/xiaotaiye88/qx-jd-scripts",
+      "script": "https://raw.githubusercontent.com/xiaotaiye88/qx-jd-scripts/master/unicom10010.js?v=v20261209",
+      "keys": [
+        "unicom10010_do_tasks",
+        "unicom10010_do_ttvillage",
+        "unicom10010_tt_charge",
+        "unicom10010_cookie"
+      ],
+      "settings": [
+        {
+          "id": "unicom10010_do_tasks",
+          "name": "执行签到页每日任务",
+          "desc": "自动完成签到页浏览/逛逛任务并领取话费红包奖励（默认开启）。",
+          "type": "boolean",
+          "val": true
+        },
+        {
+          "id": "unicom10010_do_ttvillage",
+          "name": "执行通通乡村活动",
+          "desc": "自动通过 SSO 登录通通乡村，完成签到、垃圾分类、互动任务、收能量球（默认开启）。",
+          "type": "boolean",
+          "val": true
+        },
+        {
+          "id": "unicom10010_tt_charge",
+          "name": "通通乡村自动充能与收获",
+          "desc": "自动收获成熟作物，并使用多余碳能量给在种作物充能（每次 50g，默认开启）。",
+          "type": "boolean",
+          "val": true
+        },
+        {
+          "id": "unicom10010_cookie",
+          "name": "联通 Cookie（自动抓取）",
+          "desc": "由 rewrite 钩子自动写入，通常无需手动填写。",
+          "type": "textarea",
+          "autoGrow": true,
+          "val": ""
+        }
+      ]
+    }
+  ]
+}

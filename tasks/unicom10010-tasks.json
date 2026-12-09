@@ -1,0 +1,8 @@
+{
+    "name": "中国联通签到 - QX Task Gallery",
+    "description": "中国联通：自动续期 Cookie + 每日签到 + 月签有礼 + 签到页浏览任务 + 通通乡村（签到/垃圾分类/互动任务/收球/自动充能收获），见 unicom10010.README.md",
+    "raw": "https://raw.githubusercontent.com/xiaotaiye88/qx-jd-scripts/master/tasks/unicom10010-tasks.json",
+    "task": [
+        "15 8 * * * https://raw.githubusercontent.com/xiaotaiye88/qx-jd-scripts/master/unicom10010.js?v=v20261209, tag=联通签到与通通乡村, img-url=https://raw.githubusercontent.com/Orz-3/mini/master/Color/10010.png, enabled=true"
+    ]
+}

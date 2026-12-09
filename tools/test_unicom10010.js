@@ -1,0 +1,295 @@
+'use strict';
+
+const assert = require('assert');
+
+const store = {};
+const notifications = [];
+
+global.$prefs = {
+  valueForKey: (k) => (Object.prototype.hasOwnProperty.call(store, k) ? store[k] : null),
+  setValueForKey: (v, k) => {
+    store[k] = String(v);
+    return true;
+  },
+};
+global.$notify = (title, sub, body) => {
+  notifications.push({ title, sub, body });
+};
+global.$done = () => {};
+
+const unicom = require('../unicom10010.js');
+
+function testCookieMergeWithExpiresComma() {
+  const base = 'ecs_token=old_tok; c_mobile=18600000000; other=1';
+  const setCookie =
+    'ecs_token=new_tok; Expires=Wed, 09 Dec 2026 03:00:00 GMT; Path=/, ' +
+    't3_token=t3_val; Expires=Thu, 10 Dec 2026 03:00:00 GMT; Path=/';
+  const merged = unicom.mergeCookies(base, setCookie);
+  assert.strictEqual(unicom.extractCookieVal(merged, 'ecs_token'), 'new_tok');
+  assert.strictEqual(unicom.extractCookieVal(merged, 't3_token'), 't3_val');
+  assert.strictEqual(unicom.extractCookieVal(merged, 'c_mobile'), '18600000000');
+  assert.strictEqual(unicom.extractCookieVal(merged, 'other'), '1');
+  console.log('[PASS] mergeCookies handles Set-Cookie Expires commas cleanly');
+}
+
+function testHookCapture() {
+  for (const k of Object.keys(store)) delete store[k];
+  notifications.length = 0;
+
+  // 1) onLine.htm body capture
+  global.$request = {
+    url: 'https://loginxx.10010.com/mobileService/onLine.htm',
+    headers: {
+      'User-Agent': 'ChinaUnicom4.x/13.2',
+      Cookie: 'ecs_token=tok_from_online; c_mobile=18600000000',
+    },
+    body: 'reqtime=1000&version=iphone_c@13.0200&token_online=online_tok_1&appId=dummy_appid',
+  };
+  unicom.hookMain();
+  assert.ok(store.unicom10010_online_body.includes('token_online=online_tok_1'));
+  assert.strictEqual(unicom.extractCookieVal(store.unicom10010_cookie, 'ecs_token'), 'tok_from_online');
+  assert.strictEqual(notifications.length, 1);
+
+  // 2) activity.10010.com header + imei capture
+  global.$request = {
+    url: 'https://activity.10010.com/sixPalaceGridTurntableLottery/signin/getContinuous?taskId=&channel=shouye&imei=TEST-IMEI-001',
+    headers: {
+      Cookie: 'ecs_token=tok_updated; t3_token=t3_abc; c_mobile=18600000000',
+    },
+  };
+  unicom.hookMain();
+  assert.strictEqual(unicom.extractCookieVal(store.unicom10010_cookie, 'ecs_token'), 'tok_updated');
+  assert.strictEqual(store.unicom10010_imei, 'TEST-IMEI-001');
+  assert.strictEqual(notifications.length, 2);
+
+  delete global.$request;
+  console.log('[PASS] hookMain captures onLine token_online, ecs_token, and imei');
+}
+
+async function testFullCronFlow() {
+  for (const k of Object.keys(store)) delete store[k];
+  notifications.length = 0;
+
+  store.unicom10010_cookie = 'ecs_token=tok_1; c_mobile=18600000000';
+  store.unicom10010_online_url = 'https://loginxx.10010.com/mobileService/onLine.htm';
+  store.unicom10010_online_body = 'reqtime=1000&token_online=online_tok_1&appId=dummy';
+  store.unicom10010_imei = 'TEST-IMEI-001';
+  store.unicom10010_do_tasks = 'true';
+  store.unicom10010_do_ttvillage = 'true';
+  store.unicom10010_tt_charge = 'true';
+
+  let ttGameCalls = 0;
+  let chargeCalls = 0;
+  let doneCalled = false;
+  global.$done = () => { doneCalled = true; };
+
+  global.$task = {
+    fetch: async ({ url, headers, body }) => {
+      if (url.includes('/mobileService/onLine.htm')) {
+        assert.ok(!body.includes('reqtime=1000'), 'reqtime should be updated');
+        return {
+          headers: { 'Set-Cookie': 'ecs_token=tok_refreshed; Path=/' },
+          body: JSON.stringify({ code: '0', token_online: 'online_tok_2' }),
+        };
+      }
+      if (url.includes('/signin/getContinuous')) {
+        assert.ok(headers.Cookie.includes('ecs_token=tok_refreshed'), 'should use refreshed cookie');
+        return {
+          headers: {},
+          body: JSON.stringify({ code: '0000', data: { todayIsSignIn: 'n', continueCountCur: '2' } }),
+        };
+      }
+      if (url.includes('/signin/daySign')) {
+        return {
+          headers: {},
+          body: JSON.stringify({ code: '0000', data: { prizeName: '0.01元话费红包' } }),
+        };
+      }
+      if (url.includes('/signin/getIntegral')) {
+        return { headers: {}, body: JSON.stringify({ code: '0000', data: { integralTotal: '5688' } }) };
+      }
+      if (url.includes('/floor/getMonthSign')) {
+        return {
+          headers: {},
+          body: JSON.stringify({
+            code: '0000',
+            data: {
+              taskList: [
+                { id: 'mid1', taskId: 'mtask1', taskName: '第一个月', taskStatus: '1' },
+                { id: 'mid2', taskId: 'mtask2', taskName: '第二个月', taskStatus: '0' },
+              ],
+            },
+          }),
+        };
+      }
+      if (url.includes('/task/taskList?type=0')) {
+        return {
+          headers: {},
+          body: JSON.stringify({
+            code: '0000',
+            data: {
+              taskList: [
+                { id: 't_todo', taskName: '逛逛任务', taskState: '1' },
+                { id: 't_wait', taskName: '待领任务', taskState: '0' },
+                { id: 't_done', taskName: '已领任务', taskState: '3' },
+              ],
+            },
+          }),
+        };
+      }
+      if (url.includes('/task/taskList?type=1')) {
+        return { headers: {}, body: JSON.stringify({ code: '0000', data: { taskList: [] } }) };
+      }
+      if (url.includes('/task/completeTask')) {
+        assert.ok(url.includes('taskId=t_todo'));
+        return { headers: {}, body: JSON.stringify({ code: '0000', data: { taskId: 't_todo' } }) };
+      }
+      if (url.includes('/task/getTaskReward')) {
+        if (url.includes('taskType=30')) {
+          return { headers: {}, body: JSON.stringify({ code: '0000', data: { prizeName: '话费红包', prizeNameRed: '+0.05元' } }) };
+        }
+        return { headers: {}, body: JSON.stringify({ code: '0000', data: { prizeName: '话费红包', prizeNameRed: '+0.03元' } }) };
+      }
+      if (url.includes('/cu-ca-app-front/v1/login/ttGame')) {
+        ttGameCalls++;
+        if (ttGameCalls === 1) {
+          return {
+            headers: { 'Set-Cookie': 'CucaSession=sess1; Path=/' },
+            body: JSON.stringify({ code: '4003', data: 'https://epay.10010.com/woauth2/login?mock=1' }),
+          };
+        }
+        return { headers: {}, body: JSON.stringify({ code: '0000' }) };
+      }
+      if (url.includes('/woauth2/login')) {
+        return { headers: {}, body: '<script>var token = "wo_tok_123";</script>' };
+      }
+      if (url.includes('/woauth2/after-collected-device-digest')) {
+        assert.ok(url.includes('wo_tok_123'));
+        return {
+          headers: { Location: 'https://m.client.10010.com/mobileService/openPlatform/openPlatLineNew.htm?to_url=mock' },
+          body: '',
+        };
+      }
+      if (url.includes('openPlatLineNew.htm')) {
+        assert.ok(headers.Cookie.includes('ecs_token=tok_refreshed'));
+        return {
+          headers: { Location: 'https://epay.10010.com/woauth2/sjyyt-new/callback-for-ticket?ticket=tk1' },
+          body: '',
+        };
+      }
+      if (url.includes('/callback-for-ticket')) {
+        return { headers: { Location: 'https://epay.10010.com/cu-ca-app-front/v1/login/callback?rptid=r1' }, body: '' };
+      }
+      if (url.includes('/v1/login/callback')) {
+        return { headers: { 'Set-Cookie': 'CucaSession=sess_authed; Path=/' }, body: '' };
+      }
+      if (url.includes('/cu-ca-game-front/user/v1/login')) {
+        assert.ok(headers.Cookie.includes('CucaSession=sess_authed'));
+        return {
+          headers: {},
+          body: JSON.stringify({
+            code: 0,
+            token: 'tt_uuid_token',
+            data: { userId: 'u1001', chargeLevel: { carbonNum: 120, land: 4 } },
+          }),
+        };
+      }
+      if (url.includes('/client/v1/sign/info')) {
+        assert.strictEqual(headers.Authorization, 'tt_uuid_token');
+        return { headers: {}, body: JSON.stringify({ code: 0, data: { signinCode: 'sc1' } }) };
+      }
+      if (url.includes('/client/v1/sign/user')) {
+        return { headers: {}, body: JSON.stringify({ code: 0, serverTime: Date.now(), data: { lastSigninTime: null } }) };
+      }
+      if (url.includes('/client/v1/sign/signIn')) {
+        return { headers: {}, body: JSON.stringify({ code: 0 }) };
+      }
+      if (url.includes('/user/v1/start')) {
+        return { headers: {}, body: JSON.stringify({ code: 0, data: { answerNo: 'ans1' } }) };
+      }
+      if (url.includes('/user/v1/finish')) {
+        return { headers: {}, body: JSON.stringify({ code: 0 }) };
+      }
+      if (url.includes('/client/v1/task/list')) {
+        return {
+          headers: {},
+          body: JSON.stringify({
+            code: 0,
+            data: [
+              {
+                taskGroup: 'PALY',
+                taskList: [
+                  {
+                    taskCode: 'GAME1',
+                    taskType: 'GAME',
+                    taskStatus: chargeCalls === 0 ? 'UNDO' : 'DONE',
+                    jumpUrl: 'https://example.com',
+                    carbonEnergyAmount: 50,
+                  },
+                ],
+              },
+            ],
+          }),
+        };
+      }
+      if (url.includes('/client/v1/task/do')) {
+        return { headers: {}, body: JSON.stringify({ code: 0 }) };
+      }
+      if (url.includes('/client/v1/task/finish')) {
+        return { headers: {}, body: JSON.stringify({ code: 0 }) };
+      }
+      if (url.includes('/plant/v1/chargeRecords')) {
+        return { headers: {}, body: JSON.stringify({ code: 0, data: [{ status: 2 }] }) };
+      }
+      if (url.includes('/plant/v1/recordAward')) {
+        return { headers: {}, body: JSON.stringify({ code: 0 }) };
+      }
+      if (url.includes('/plant/v1/user')) {
+        return {
+          headers: {},
+          body: JSON.stringify({
+            code: 0,
+            data: [
+              { landIndex: 1, status: 2, plant: { plantId: 'P_MATURE' } },
+              { landIndex: 2, status: 3, plant: { plantId: 'P_GROWING' } },
+            ],
+          }),
+        };
+      }
+      if (url.includes('/plant/v1/harvest')) {
+        return { headers: {}, body: JSON.stringify({ code: 0 }) };
+      }
+      if (url.includes('/plant/v1/charge')) {
+        chargeCalls++;
+        return { headers: {}, body: JSON.stringify({ code: 0 }) };
+      }
+      throw new Error('Unexpected URL: ' + url);
+    },
+  };
+
+  await unicom.cronMain();
+  assert.ok(doneCalled, '$done() not called');
+  assert.ok(store.unicom10010_online_body.includes('token_online=online_tok_2'), 'token_online should rotate');
+  assert.strictEqual(notifications.length, 1);
+  const body = notifications[0].body;
+  assert.ok(body.includes('186****0000'), 'masked account missing');
+  assert.ok(body.includes('签到成功'), 'daily signin missing');
+  assert.ok(body.includes('5688'), 'integral missing');
+  assert.ok(body.includes('月签有礼'), 'month sign missing');
+  assert.ok(body.includes('新领 2 项'), 'daily tasks missing');
+  assert.ok(body.includes('通通乡村'), 'ttVillage missing');
+  assert.ok(body.includes('分类+50g'), 'trash sorting game missing');
+  assert.ok(body.includes('收球✓'), 'hover ball missing');
+  assert.ok(body.includes('收获1块'), 'harvest missing');
+  assert.ok(body.includes('充能3次'), 'charge count expected 3 (120+50=170 -> 3x50)');
+  console.log('[PASS] cronMain end-to-end executes onLine refresh, signin, monthSign, tasks, and full 通通乡村 flow');
+}
+
+(async () => {
+  testCookieMergeWithExpiresComma();
+  testHookCapture();
+  await testFullCronFlow();
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
