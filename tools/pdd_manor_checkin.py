@@ -11,6 +11,7 @@ import re
 import sys
 import time
 from typing import Any
+from urllib.parse import urlencode
 
 import requests
 
@@ -73,6 +74,7 @@ class PddManorClient:
         self.ua = ua or DEFAULT_UA
         self.timeout = timeout
         self.tubetoken = ""
+        self.uid = self.session.cookies.get("pdd_user_id", "")
 
     def fetch_garden_state(self) -> dict[str, Any] | None:
         resp = self.session.get(
@@ -111,8 +113,17 @@ class PddManorClient:
         if self.anti_token:
             headers["anti-token"] = self.anti_token
 
+        params: list[tuple[str, str]] = []
+        if path == "/manor/mission/complete":
+            params.append(("ts", str(int(time.time() * 1000))))
+        if self.uid:
+            params.append(("pdduid", self.uid))
+        req_url = f"{ORIGIN}/proxy/api/api{path}"
+        if params:
+            req_url += "?" + urlencode(params)
+
         resp = self.session.post(
-            f"{ORIGIN}/proxy/api/api{path}",
+            req_url,
             json=body,
             headers=headers,
             timeout=self.timeout,
@@ -136,6 +147,8 @@ class PddManorClient:
         if not info or info.get("error_code") == 40001:
             return {"ok": False, "message": "登录态已失效，请重新打开微信小程序多多果园"}
 
+        if info.get("uid"):
+            self.uid = str(info["uid"])
         if info.get("tubetoken"):
             self.tubetoken = str(info["tubetoken"])
 
@@ -172,9 +185,12 @@ class PddManorClient:
                             },
                         },
                     )
-                    if r.get("result"):
-                        water = int(r.get("water_amount", water))
+                    if r.get("result") is True:
+                        if r.get("water_amount") is not None:
+                            water = int(r["water_amount"])
                         report["actions"].append(f"三餐领水 +{r.get('reward_amount', 0)}g")
+                    elif r.get("error_msg") or r.get("error_code"):
+                        report["actions"].append(f"三餐领水失败: {r.get('error_msg') or r.get('error_code')}")
 
             bucket = info.get("water_bucket_vo") or {}
             if int(bucket.get("bucket_water_amount") or 0) > 0:
@@ -192,6 +208,8 @@ class PddManorClient:
                     if gr.get("water_amount") is not None:
                         water = int(gr["water_amount"])
                     report["actions"].append(f"滴水壶 +{gained}g")
+                elif gr.get("error_msg") or gr.get("error_code"):
+                    report["actions"].append(f"滴水壶失败: {gr.get('error_msg') or gr.get('error_code')}")
 
             ml_res = self.manor_post(
                 "/manor/mission/list",

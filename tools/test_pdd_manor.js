@@ -109,8 +109,10 @@ async function testCronMainFullFlow() {
 
       const parsedBody = JSON.parse(body || '{}');
       assert.strictEqual(headers['anti-token'], 'A'.repeat(120), 'anti-token missing');
+      assert.ok(url.includes('pdduid=998877'), 'Missing pdduid query param on: ' + url);
 
       if (url.includes('/manor/mission/complete')) {
+        assert.ok(/[?&]ts=\d+/.test(url), 'Missing ts query param on mission/complete: ' + url);
         if (parsedBody.mission_type === 37265) {
           assert.strictEqual(parsedBody.tubetoken, 'tube_ssr_1');
           return {
@@ -292,12 +294,124 @@ async function testHeaderOnlyCaptureAndFallback() {
   console.log('[PASS] AccessToken header capture and pdd_access_token fallback work');
 }
 
+async function testNullWaterAmountDoesNotZeroBalance() {
+  for (const k of Object.keys(store)) delete store[k];
+  notifications.length = 0;
+
+  store.pdd_manor_cookie = 'PDDAccessToken=only_one_key';
+  store.pdd_manor_water_times = '1';
+  store.pdd_manor_water_amount = '100';
+  store.pdd_manor_min_water = '200';
+  store.pdd_manor_steal_water = 'false';
+  store.pdd_manor_claim_missions = 'true';
+
+  const nowSec = (() => {
+    const d = new Date();
+    return d.getHours() * 3600 + d.getMinutes() * 60 + d.getSeconds();
+  })();
+
+  let wateredCalls = 0;
+  global.$task = {
+    fetch: async ({ url }) => {
+      if (url.includes('/garden_index_lz_0.html')) {
+        const raw = {
+          globalStore: {
+            playerInfo: {
+              user_manor_info: {
+                uid: 42730001,
+                tubetoken: 'tube_7425',
+                water_amount: 7425,
+                product: { level: 5, level_own_amount: 1900, level_amount: 2000 },
+                water_bucket_vo: { bucket_water_amount: 300 },
+                mission_list: {
+                  37265: {
+                    finished_count: 0,
+                    max_count: 3,
+                    periodList: [{ start: Math.max(0, nowSec - 60), end: nowSec + 60 }],
+                  },
+                },
+              },
+            },
+          },
+        };
+        return { headers: {}, body: `<script>window.rawData = ${JSON.stringify(raw)};</script>` };
+      }
+      if (url.includes('/manor/mission/complete')) {
+        assert.ok(url.includes('pdduid=42730001'), 'Missing pdduid');
+        assert.ok(/[?&]ts=\d+/.test(url), 'Missing ts');
+        return {
+          headers: {},
+          body: JSON.stringify({ result: false, water_amount: null, error_msg: '当前用户状态异常，请稍后重试' }),
+        };
+      }
+      if (url.includes('/manor/common/water/gain')) {
+        return {
+          headers: {},
+          body: JSON.stringify({ success: false, water_amount: null, error_msg: '当前用户状态异常，请稍后重试' }),
+        };
+      }
+      if (url.includes('/manor/mission/list')) {
+        return { headers: {}, body: JSON.stringify({ error_msg: '当前用户状态异常，请稍后重试' }) };
+      }
+      if (url.includes('/manor/water/cost')) {
+        wateredCalls++;
+        return {
+          headers: {},
+          body: JSON.stringify({
+            now_water_amount: 7325,
+            product: { level: 5, level_own_amount: 2000, level_amount: 2000 },
+          }),
+        };
+      }
+      throw new Error('Unexpected URL: ' + url);
+    },
+  };
+
+  await pdd.cronMain();
+  assert.strictEqual(wateredCalls, 1, 'Watering should NOT be skipped when mealRes.water_amount is null');
+  assert.strictEqual(notifications.length, 1);
+  const body = notifications[0].body;
+  assert.ok(body.includes('⚠️ 三餐领水: 当前用户状态异常，请稍后重试'), 'Should surface meal error instead of +0g');
+  assert.ok(!body.includes('🍚 三餐领水: +0g'), 'Must not falsely claim +0g on failure');
+  assert.ok(body.includes('🚿 浇水: 1 次 (共 100g)'), 'Should execute watering using 7425g balance');
+  assert.ok(body.includes('结余水滴: 7325g'), 'Final balance should be 7325g');
+  assert.ok(body.includes('💡 提示: 当前仅保存了部分凭证'), 'Should emit partial credential diagnostic hint');
+  console.log('[PASS] null water_amount does not zero balance and diagnostic hint works');
+}
+
+function testHookUpgradesHydratedCookie() {
+  for (const k of Object.keys(store)) delete store[k];
+  notifications.length = 0;
+
+  store.pdd_manor_cookie = 'PDDAccessToken=same_tok';
+  const longAnti = 'B'.repeat(120);
+
+  global.$request = {
+    url: 'https://mobile.yangkeduo.com/proxy/api/api/manor/water/cost?pdduid=42730001',
+    headers: {
+      'User-Agent': 'WeChatMiniApp-UA',
+      'anti-token': longAnti,
+      Cookie: 'PDDAccessToken=same_tok; pdd_user_id=42730001; api_uid=abc; _nano_fp=xyz; pdd_vds=vds1',
+    },
+  };
+  pdd.hookMain();
+  delete global.$request;
+
+  assert.strictEqual(pdd.extractCookieVal(store.pdd_manor_cookie, 'pdd_user_id'), '42730001');
+  assert.strictEqual(pdd.extractCookieVal(store.pdd_manor_cookie, '_nano_fp'), 'xyz');
+  assert.strictEqual(store.pdd_manor_anti_token, longAnti);
+  assert.strictEqual(notifications.length, 1, 'Should notify user when bare token upgrades to full cookie + anti-token');
+  console.log('[PASS] hookMain upgrades 1-key hydrated cookie to full multi-key cookie with notification');
+}
+
 (async () => {
   testExtractRawDataWithBracesInStrings();
   testHookCapture();
   await testCronMainFullFlow();
   await testRiskControlTransparency();
   await testHeaderOnlyCaptureAndFallback();
+  await testNullWaterAmountDoesNotZeroBalance();
+  testHookUpgradesHydratedCookie();
 })().catch((err) => {
   console.error(err);
   process.exit(1);

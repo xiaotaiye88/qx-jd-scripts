@@ -63,6 +63,11 @@ function pint(key, fallback) {
   const n = parseInt(String(v).trim(), 10);
   return Number.isFinite(n) && n >= 0 ? n : fallback;
 }
+function validWater(val) {
+  if (val === null || val === undefined || val === '') return false;
+  const n = Number(val);
+  return Number.isFinite(n) && n >= 0;
+}
 
 function todayStr() {
   const d = new Date();
@@ -215,8 +220,13 @@ async function manorPost(path, payload, state) {
   };
   if (state.antiToken) headers['anti-token'] = state.antiToken;
 
+  const qs = [];
+  if (path === '/manor/mission/complete') qs.push('ts=' + Date.now());
+  if (state.uid) qs.push('pdduid=' + encodeURIComponent(state.uid));
+  const reqUrl = CONF.origin + '/proxy/api/api' + path + (qs.length ? '?' + qs.join('&') : '');
+
   const resp = await httpFetch({
-    url: CONF.origin + '/proxy/api/api' + path,
+    url: reqUrl,
     method: 'POST',
     headers,
     body: JSON.stringify(bodyObj),
@@ -258,11 +268,14 @@ async function runManorFlows(state, lines) {
     return;
   }
 
+  if (info.uid) {
+    state.uid = String(info.uid);
+  }
   if (info.tubetoken) {
     state.tubetoken = info.tubetoken;
     pset(K.tubetoken, info.tubetoken);
   }
-  state.waterAmount = Number(info.water_amount || 0);
+  state.waterAmount = validWater(info.water_amount) ? Number(info.water_amount) : 0;
   let product = info.product || {};
 
   const uidMasked = info.uid ? String(info.uid).slice(0, 4) + '****' : (info.nick_name || '本机');
@@ -284,8 +297,8 @@ async function runManorFlows(state, lines) {
             store_to_water_bag: false,
             biz_ext_map: { bag_type: 1, already_complete_scan: false, is_ui_plus_complete: false },
           }, state);
-          if (mealRes.result || mealRes.water_amount !== undefined) {
-            if (mealRes.water_amount !== undefined) state.waterAmount = Number(mealRes.water_amount);
+          if (mealRes.result === true) {
+            if (validWater(mealRes.water_amount)) state.waterAmount = Number(mealRes.water_amount);
             lines.push('🍚 三餐领水: +' + (mealRes.reward_amount || 0) + 'g');
           } else if (mealRes.error_msg || mealRes.error_code) {
             lines.push('⚠️ 三餐领水: ' + (mealRes.error_msg || mealRes.error_code));
@@ -306,7 +319,7 @@ async function runManorFlows(state, lines) {
           params: { operation_type: 1, operation_channel: 5 },
         }, state);
         if (gainRes.success) {
-          if (gainRes.water_amount !== undefined && gainRes.water_amount !== null) {
+          if (validWater(gainRes.water_amount)) {
             state.waterAmount = Number(gainRes.water_amount);
           }
           const gained = (gainRes.reward_list || []).reduce((acc, r) => acc + Number(r.reward_amount || 0), 0);
@@ -358,7 +371,7 @@ async function runManorFlows(state, lines) {
         if (cRes.result) {
           claimedCnt++;
           claimedWater += Number(cRes.reward_amount || 0);
-          if (cRes.water_amount !== undefined) state.waterAmount = Number(cRes.water_amount);
+          if (validWater(cRes.water_amount)) state.waterAmount = Number(cRes.water_amount);
         }
         await sleep(300);
       }
@@ -390,7 +403,7 @@ async function runManorFlows(state, lines) {
           stolenTotal += gain;
           stolenCnt++;
         }
-        if (sRes.water_amount !== undefined) state.waterAmount = Number(sRes.water_amount);
+        if (sRes.water_amount !== undefined && validWater(sRes.water_amount)) state.waterAmount = Number(sRes.water_amount);
         if (sRes.left_can_steal_count !== undefined && Number(sRes.left_can_steal_count) <= 0) break;
         await sleep(300);
       }
@@ -430,7 +443,7 @@ async function runManorFlows(state, lines) {
           break;
         }
         wateredCnt++;
-        if (wRes.now_water_amount !== undefined) state.waterAmount = Number(wRes.now_water_amount);
+        if (validWater(wRes.now_water_amount)) state.waterAmount = Number(wRes.now_water_amount);
         if (wRes.product) product = wRes.product;
         await sleep(500);
       } catch (e) {
@@ -447,7 +460,15 @@ async function runManorFlows(state, lines) {
     }
   }
 
-  // 6) 当前进度汇总
+  // 6) 当前进度汇总与凭证完整性诊断
+  const cookieKeyCount = Object.keys(parseCookieStr(state.cookie)).length;
+  if (lines.some(l => l.includes('用户状态异常')) && (cookieKeyCount < 3 || !state.antiToken)) {
+    lines.push(
+      '💡 提示: 当前仅保存了部分凭证(Cookie ' + cookieKeyCount + ' 项' +
+      (state.antiToken ? '' : '，缺 anti-token') +
+      ')，请在微信小程序重新打开多多果园并点一次浇水，捕获完整 Cookie 与风控头后重试'
+    );
+  }
   const lvInfo = product && product.level !== undefined
     ? 'Lv.' + product.level + ' (' + (product.level_own_amount || 0) + '/' + (product.level_amount || 0) + ')'
     : '';
@@ -464,8 +485,10 @@ function hookMain() {
     const hdrToken = getHeader(headers, 'accesstoken') || '';
     const anti = getHeader(headers, 'anti-token') || '';
     const ua = getHeader(headers, 'user-agent') || '';
+    const prevAnti = pget(K.antiToken) || '';
+    const capturedAnti = Boolean(anti && anti.length > 50);
 
-    if (anti && anti.length > 50) {
+    if (capturedAnti) {
       pset(K.antiToken, anti);
     }
     if (ua && /mobile\.yangkeduo\.com/.test(url)) {
@@ -475,10 +498,13 @@ function hookMain() {
     let tokenVal = extractCookieVal(ck, 'PDDAccessToken') || hdrToken;
     const existing = pget(K.cookie) || '';
     const prevToken = extractCookieVal(existing, 'PDDAccessToken');
+    const prevKeyCount = Object.keys(parseCookieStr(existing)).length;
+    const ckMap = parseCookieStr(ck);
+    const ckKeyCount = Object.keys(ckMap).length;
     let merged = existing;
     let updated = false;
 
-    if (ck && ck.includes('PDDAccessToken=')) {
+    if (ck && (ck.includes('PDDAccessToken=') || (prevToken && ckKeyCount > 1))) {
       merged = mergeCookies(existing, ck.split(';'));
       updated = true;
     } else if (hdrToken) {
@@ -486,15 +512,23 @@ function hookMain() {
       updated = true;
     }
 
+    const mergedKeyCount = Object.keys(parseCookieStr(merged)).length;
     if (updated) {
       pset(K.cookie, merged);
       tokenVal = extractCookieVal(merged, 'PDDAccessToken') || tokenVal;
-      if (tokenVal && tokenVal !== prevToken) {
-        console.log('[pdd_manor] hook: captured new PDDAccessToken');
-        if (typeof $notify === 'function') {
-          $notify('拼多多果园凭证', '已更新凭证', 'Cookie 与风控参数已保存');
-        }
-      }
+    }
+
+    const upgradedToFullCookie = mergedKeyCount > prevKeyCount && mergedKeyCount >= 3;
+    const newlyCapturedAnti = capturedAnti && !prevAnti;
+    const newToken = Boolean(tokenVal && tokenVal !== prevToken);
+
+    if (updated || capturedAnti) {
+      console.log('[pdd_manor] hook: cookieKeys=' + mergedKeyCount + ', hasAntiToken=' + Boolean(capturedAnti || prevAnti));
+    }
+
+    if ((newToken || upgradedToFullCookie || newlyCapturedAnti) && typeof $notify === 'function') {
+      if (newToken) console.log('[pdd_manor] hook: captured new PDDAccessToken');
+      $notify('拼多多果园凭证', '已更新凭证', 'Cookie (' + mergedKeyCount + ' 项) 与风控参数已保存');
     }
 
     if (tokenVal) {
@@ -528,11 +562,14 @@ async function cronMain() {
 
   const state = {
     cookie,
+    uid: extractCookieVal(cookie, 'pdd_user_id') || '',
     tubetoken: (pget(K.tubetoken) || '').trim(),
     antiToken: (pget(K.antiToken) || '').trim(),
     ua: (pget(K.ua) || '').trim() || CONF.defaultUa,
     waterAmount: 0,
   };
+  const cookieKeyCount = Object.keys(parseCookieStr(cookie)).length;
+  console.log('[pdd_manor] init: cookieKeys=' + cookieKeyCount + ', hasAntiToken=' + Boolean(state.antiToken) + ', hasUid=' + Boolean(state.uid));
 
   const lines = [];
   try {
