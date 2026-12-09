@@ -5,8 +5,10 @@
  *
  * 双模式（自动识别，无需手动切换）：
  *   1) rewrite 钩子：打开微信小程序「拼多多 → 多多果园」时自动捕获 Cookie（含 PDDAccessToken）、anti-token、UA
- *   2) cron 定时任务：拉取果园页面 SSR 状态(tubetoken/水滴/作物) -> 三餐领水(37265) -> 滴水壶(200263)
- *                     -> 领取已达标任务 -> 好友偷水 -> 自动浇水
+ *   2) cron 定时任务：拉取果园页面 SSR 状态(tubetoken/水滴/作物) -> 三餐领水(37265) -> 气泡领水(200263)
+ *                     -> 每日打卡(36069)/免费化肥(37210)/免费水滴(36155)/储水罐(201763)/达标任务
+ *                     -> 闯关领水(201802 浇水前后双检) -> 真人节奏浇水 -> 好友偷水(最多2位)
+ *                     -> 遇到 10018 风控立即熔断停手
  *
  * 定时执行无静默跳过门禁：每次定时触发或手动运行都会完整执行、打印 [pdd_manor] 日志并发送 $notify 通知。
  */
@@ -26,7 +28,10 @@ const CONF = {
   minWater: 200,
   stealWater: true,
   claimMissions: true,
-  maxStealFriends: 5,
+  doBrowse: true,
+  maxStealFriends: 2,
+  delayScale: 1,
+  browseTimeBudgetMs: 18000,
 };
 
 const K = {
@@ -40,6 +45,7 @@ const K = {
   minWater: 'pdd_manor_min_water',
   stealWater: 'pdd_manor_steal_water',
   claimMissions: 'pdd_manor_claim_missions',
+  doBrowse: 'pdd_manor_do_browse',
 };
 
 // ========================= 存储工具 =========================
@@ -80,6 +86,33 @@ function secondsSinceMidnight() {
 }
 
 const sleep = ms => new Promise(res => setTimeout(res, ms));
+
+async function humanDelay(minMs, maxMs) {
+  const scale = Number(CONF.delayScale);
+  if (!Number.isFinite(scale) || scale <= 0) return;
+  const span = Math.max(0, maxMs - minMs);
+  const ms = Math.round((minMs + Math.random() * span) * scale);
+  if (ms > 0) await sleep(ms);
+}
+
+function isRiskError(res) {
+  if (!res || typeof res !== 'object') return false;
+  if (Number(res.error_code) === 10018) return true;
+  const msg = String(res.error_msg || '');
+  return /用户状态异常|操作频繁|风控/.test(msg);
+}
+
+function checkRisk(res, state) {
+  if (isRiskError(res)) {
+    state.riskTripped = true;
+    return true;
+  }
+  return false;
+}
+
+function staySeconds(state) {
+  return Math.max(5, Math.floor((Date.now() - (state.startTs || Date.now())) / 1000));
+}
 
 // ========================= Cookie / Header 工具 =========================
 function getHeader(headers, name) {
@@ -221,7 +254,9 @@ async function manorPost(path, payload, state) {
   if (state.antiToken) headers['anti-token'] = state.antiToken;
 
   const qs = [];
-  if (path === '/manor/mission/complete') qs.push('ts=' + Date.now());
+  if (path === '/manor/mission/complete' || path === '/manor/mission/complete/gain') {
+    qs.push('ts=' + Date.now());
+  }
   if (state.uid) qs.push('pdduid=' + encodeURIComponent(state.uid));
   const reqUrl = CONF.origin + '/proxy/api/api' + path + (qs.length ? '?' + qs.join('&') : '');
 
@@ -249,16 +284,67 @@ async function manorPost(path, payload, state) {
     state.tubetoken = data.tubetoken;
     pset(K.tubetoken, data.tubetoken);
   }
+  if (data && data.activity_vo_map && data.activity_vo_map['201802']) {
+    state.act201802 = data.activity_vo_map['201802'];
+  }
   return data;
+}
+
+async function claim201802Ready(state, summary) {
+  if (state.riskTripped || !state.act201802) return;
+  const subTasks = Array.isArray(state.act201802.sub_task_list) ? state.act201802.sub_task_list : [];
+  for (const t of subTasks) {
+    if (state.riskTripped) break;
+    if (!t || Number(t.status) !== 2) continue;
+    await humanDelay(2000, 3500);
+    const res = await manorPost('/manor/common/water/gain', {
+      fun_id: 'wechat_app_home',
+      type: 201802,
+      low_end_device: 'false',
+      params: { taskId: t.task_id, isFinalReward: false },
+    }, state);
+    if (res.success) {
+      if (validWater(res.water_amount)) state.waterAmount = Number(res.water_amount);
+      const gained = (res.reward_list || []).reduce((acc, r) => acc + Number(r.reward_amount || 0), 0);
+      summary.count++;
+      summary.water += gained;
+    } else if (checkRisk(res, state)) {
+      summary.err = String(res.error_msg || res.error_code);
+      break;
+    }
+  }
+  const finalVo = state.act201802 && state.act201802.final_reward;
+  if (!state.riskTripped && finalVo && Number(finalVo.status) === 2) {
+    await humanDelay(2000, 3500);
+    const fRes = await manorPost('/manor/common/water/gain', {
+      fun_id: 'wechat_app_home',
+      type: 201802,
+      low_end_device: 'false',
+      params: { taskId: 1, isFinalReward: true },
+    }, state);
+    if (fRes.success) {
+      if (validWater(fRes.water_amount)) state.waterAmount = Number(fRes.water_amount);
+      const gained = (fRes.reward_list || []).reduce((acc, r) => acc + Number(r.reward_amount || 0), 0);
+      summary.count++;
+      summary.water += gained;
+    } else if (checkRisk(fRes, state)) {
+      summary.err = String(fRes.error_msg || fRes.error_code);
+    }
+  }
 }
 
 // ========================= 果园自动化流程 =========================
 async function runManorFlows(state, lines) {
   const claimMissions = pbool(K.claimMissions, CONF.claimMissions);
   const stealWater = pbool(K.stealWater, CONF.stealWater);
+  const doBrowse = pbool(K.doBrowse, CONF.doBrowse);
   const waterTimes = pint(K.waterTimes, CONF.waterTimes);
   const perCost = pint(K.waterAmount, CONF.waterAmount) || 100;
   const minWater = pint(K.minWater, CONF.minWater);
+
+  state.startTs = Date.now();
+  state.riskTripped = false;
+  state.act201802 = null;
 
   // 1) 获取 SSR 初始状态
   const info = await fetchGardenState(state);
@@ -276,20 +362,26 @@ async function runManorFlows(state, lines) {
     pset(K.tubetoken, info.tubetoken);
   }
   state.waterAmount = validWater(info.water_amount) ? Number(info.water_amount) : 0;
+  state.act201802 = (info.activity_vo_map && info.activity_vo_map['201802']) || null;
   let product = info.product || {};
 
   const uidMasked = info.uid ? String(info.uid).slice(0, 4) + '****' : (info.nick_name || '本机');
   lines.push('🌳 账号: ' + uidMasked + ' | 初始水滴: ' + state.waterAmount + 'g');
+  await humanDelay(1500, 2500);
 
-  // 2) 三餐领水 (37265) + 滴水壶 (200263)
+  const c201802Summary = { count: 0, water: 0, browseDone: 0, browseWater: 0, browseDeferred: false, err: '' };
+
+  // 2) 三餐领水 (37265) + 气泡领水 (200263)
   if (claimMissions) {
     const m37265 = info.mission_list && info.mission_list['37265'];
+    let mealAttempted = false;
     if (m37265 && Number(m37265.finished_count || 0) < Number(m37265.max_count || 3)) {
       const nowSec = secondsSinceMidnight();
       const inPeriod = Array.isArray(m37265.periodList) && m37265.periodList.some(
         p => nowSec >= Number(p.start || 0) && nowSec <= Number(p.end || 0)
       );
       if (inPeriod) {
+        mealAttempted = true;
         try {
           const mealRes = await manorPost('/manor/mission/complete', {
             mission_type: 37265,
@@ -301,16 +393,21 @@ async function runManorFlows(state, lines) {
             if (validWater(mealRes.water_amount)) state.waterAmount = Number(mealRes.water_amount);
             lines.push('🍚 三餐领水: +' + (mealRes.reward_amount || 0) + 'g');
           } else if (mealRes.error_msg || mealRes.error_code) {
+            checkRisk(mealRes, state);
             lines.push('⚠️ 三餐领水: ' + (mealRes.error_msg || mealRes.error_code));
           }
         } catch (e) {
           lines.push('⚠️ 三餐领水异常: ' + (e && e.message ? e.message : e));
         }
+        await humanDelay(2000, 3500);
       }
+    }
+    if (!mealAttempted) {
+      lines.push('🍚 三餐领水: 非时段或本轮已领');
     }
 
     const act200263 = info.activity_vo_map && info.activity_vo_map['200263'];
-    if (act200263 && Number(act200263.status) === 1) {
+    if (!state.riskTripped && act200263 && Number(act200263.status) === 1) {
       try {
         const gainRes = await manorPost('/manor/common/water/gain', {
           fun_id: 'wechat_app_home',
@@ -325,108 +422,213 @@ async function runManorFlows(state, lines) {
           const gained = (gainRes.reward_list || []).reduce((acc, r) => acc + Number(r.reward_amount || 0), 0);
           lines.push('💧 气泡领水: +' + gained + 'g');
         } else if (gainRes.error_msg || gainRes.error_code) {
+          checkRisk(gainRes, state);
           lines.push('⚠️ 气泡领水: ' + (gainRes.error_msg || gainRes.error_code));
         }
       } catch (e) {
         lines.push('⚠️ 气泡领水异常: ' + (e && e.message ? e.message : e));
       }
+      await humanDelay(2000, 3500);
     }
 
-    // 3) 扫描并领取已达标果园任务
-    try {
-      const mRes = await manorPost('/manor/mission/list', {
-        mission_types: [],
-        source: 'WATER_LIST_ICON',
-        activity_id_list: CONF.missionActivityIds,
-        fun_id: 'wechat_app_home',
-        lower_end_device: false,
-      }, state);
-      const candidates = [];
-      const collectFrom = map => {
-        if (!map || typeof map !== 'object') return;
-        for (const mk of Object.keys(map)) {
-          const mv = map[mk];
-          if (mv && Number(mv.finished_count || 0) > Number(mv.drawed_count || 0)) {
-            candidates.push(Number(mk));
-          }
-        }
-      };
-      collectFrom(mRes.mission_list);
-      if (mRes.activity_vo_map && typeof mRes.activity_vo_map === 'object') {
-        for (const ak of Object.keys(mRes.activity_vo_map)) {
-          const avo = mRes.activity_vo_map[ak];
-          if (avo) collectFrom(avo.mission_list);
-        }
-      }
+    // 3) 每日打卡(36069) + 免费化肥(37210) + 免费水滴(36155) + 储水罐(201763) + 其他达标任务
+    const dailyParts = [];
+    const nowEpoch = Math.floor(Date.now() / 1000);
+    const ssrMissions = info.mission_list || {};
 
-      let claimedCnt = 0;
-      let claimedWater = 0;
-      for (const mType of candidates) {
-        if (!Number.isFinite(mType)) continue;
-        const cRes = await manorPost('/manor/mission/complete', {
-          mission_type: mType,
-          fun_id: 'wechat_app_home',
+    const m36069 = ssrMissions['36069'];
+    if (
+      !state.riskTripped &&
+      m36069 &&
+      Number(m36069.finished_count || 0) < Number(m36069.max_count || 1) &&
+      Number(m36069.unified_status) === 200
+    ) {
+      try {
+        const res36069 = await manorPost('/manor/mission/complete', { mission_type: 36069 }, state);
+        if (res36069.result === true) {
+          if (validWater(res36069.water_amount)) state.waterAmount = Number(res36069.water_amount);
+          dailyParts.push('打卡成功');
+        } else if (checkRisk(res36069, state)) {
+          dailyParts.push('打卡风控暂停');
+        }
+      } catch (e) {
+        dailyParts.push('打卡异常');
+      }
+      await humanDelay(2000, 3500);
+    }
+
+    const m37210 = ssrMissions['37210'];
+    if (
+      !state.riskTripped &&
+      m37210 &&
+      Number(m37210.finished_count || 0) < Number(m37210.max_count || 3) &&
+      Number(m37210.unified_status) === 200 &&
+      Number(m37210.next_available_time || 0) <= nowEpoch
+    ) {
+      try {
+        const res37210 = await manorPost('/manor/mission/complete/gain', {
+          mission_type: 37210,
+          gain_time: 1,
+          no_reward: false,
           store_to_water_bag: false,
         }, state);
-        if (cRes.result) {
-          claimedCnt++;
-          claimedWater += Number(cRes.reward_amount || 0);
-          if (validWater(cRes.water_amount)) state.waterAmount = Number(cRes.water_amount);
+        if (Array.isArray(res37210.reward_list) && res37210.reward_list.length > 0) {
+          if (validWater(res37210.water_amount)) state.waterAmount = Number(res37210.water_amount);
+          const fertAmt = res37210.reward_list.reduce((acc, r) => acc + Number(r.reward_amount || 0), 0);
+          dailyParts.push('免费化肥 +' + fertAmt);
+        } else if (checkRisk(res37210, state)) {
+          dailyParts.push('化肥风控暂停');
         }
-        await sleep(300);
+      } catch (e) {
+        dailyParts.push('化肥异常');
       }
-      if (claimedCnt > 0) {
-        lines.push('🎁 达标任务: 领取 ' + claimedCnt + ' 项 (+' + claimedWater + 'g)');
-      }
-    } catch (e) {
-      lines.push('⚠️ 任务查询异常: ' + (e && e.message ? e.message : e));
+      await humanDelay(2000, 3500);
     }
-  }
 
-  // 4) 好友偷水
-  if (stealWater) {
-    try {
-      const fRes = await manorPost('/manor-query/friend/list/page', { page_num: 1 }, state);
-      const targets = (fRes.friend_list || []).filter(
-        f => f && f.uid && f.steal_water_status && Number(f.steal_water_status.status) === 2
-      );
-      let stolenTotal = 0;
-      let stolenCnt = 0;
-      for (const friend of targets.slice(0, CONF.maxStealFriends)) {
-        const sRes = await manorPost('/manor/steal/water', {
-          friend_uid: friend.uid,
-          dog_status: 1,
+    const m36155 = ssrMissions['36155'];
+    if (
+      !state.riskTripped &&
+      m36155 &&
+      Number(m36155.finished_count || 0) < Number(m36155.max_count || 3) &&
+      Number(m36155.unified_status) === 200 &&
+      Number(m36155.next_available_time || 0) <= nowEpoch
+    ) {
+      try {
+        const res36155 = await manorPost('/manor/mission/complete/gain', {
+          mission_type: 36155,
+          gain_time: 1,
+          no_reward: false,
+          store_to_water_bag: false,
+          extra_info_map: {},
         }, state);
-        if (sRes.error_code || sRes.error_msg) break;
-        const gain = Number(sRes.steal_amount || sRes.real_steal_friend_water || 0);
-        if (gain > 0) {
-          stolenTotal += gain;
-          stolenCnt++;
+        if (checkRisk(res36155, state)) {
+          dailyParts.push('领水滴风控暂停');
+        } else if (Array.isArray(res36155.reward_list) && res36155.reward_list.length > 0) {
+          if (validWater(res36155.water_amount)) state.waterAmount = Number(res36155.water_amount);
+          const freeWater = res36155.reward_list.reduce((acc, r) => acc + Number(r.reward_amount || 0), 0);
+          dailyParts.push('免费水滴 +' + freeWater + 'g');
         }
-        if (sRes.water_amount !== undefined && validWater(sRes.water_amount)) state.waterAmount = Number(sRes.water_amount);
-        if (sRes.left_can_steal_count !== undefined && Number(sRes.left_can_steal_count) <= 0) break;
-        await sleep(300);
+      } catch (e) {
+        dailyParts.push('免费水滴异常');
       }
-      if (stolenCnt > 0) {
-        lines.push('🌊 好友偷水: ' + stolenCnt + ' 位 (+' + stolenTotal + 'g)');
+      await humanDelay(2000, 3500);
+    }
+
+    if (!state.riskTripped) {
+      try {
+        const mRes = await manorPost('/manor/mission/list', {
+          mission_types: [],
+          source: 'WATER_LIST_ICON',
+          activity_id_list: CONF.missionActivityIds,
+          fun_id: 'wechat_app_home',
+          lower_end_device: false,
+        }, state);
+        if (checkRisk(mRes, state)) {
+          dailyParts.push('任务查询风控暂停');
+        } else {
+          // 储水罐 201763 任务（走 /manor/water/gain）
+          const m201763 = (mRes.activity_vo_map && mRes.activity_vo_map['201763'] && mRes.activity_vo_map['201763'].mission_list) ||
+            (info.activity_vo_map && info.activity_vo_map['201763'] && info.activity_vo_map['201763'].mission_list) ||
+            {};
+          let tankCnt = 0;
+          let tankWater = 0;
+          for (const mk of Object.keys(m201763)) {
+            if (state.riskTripped) break;
+            const mv = m201763[mk];
+            const mType = Number(mk);
+            if (!mv || !Number.isFinite(mType)) continue;
+            const ready = Number(mv.unified_status) === 300 || Number(mv.finished_count || 0) > Number(mv.drawed_count || 0);
+            if (!ready) continue;
+            await humanDelay(2000, 3500);
+            const g201763 = await manorPost('/manor/water/gain', {
+              activity_id: 201763,
+              mission_type: mType,
+            }, state);
+            if (checkRisk(g201763, state)) {
+              dailyParts.push('储水罐风控暂停');
+              break;
+            }
+            if (Array.isArray(g201763.reward_list) && g201763.reward_list.length > 0) {
+              tankCnt++;
+              tankWater += g201763.reward_list.reduce((acc, r) => acc + Number(r.reward_amount || 0), 0);
+              if (validWater(g201763.water_amount)) state.waterAmount = Number(g201763.water_amount);
+            }
+          }
+          if (tankCnt > 0) {
+            dailyParts.push('储水罐 ' + tankCnt + ' 项(+' + tankWater + ')');
+          }
+
+          // 其他已达标任务（跳过 201763 与 201802）
+          const candidates = [];
+          const collectFrom = map => {
+            if (!map || typeof map !== 'object') return;
+            for (const mk of Object.keys(map)) {
+              const mv = map[mk];
+              if (mv && Number(mv.finished_count || 0) > Number(mv.drawed_count || 0)) {
+                candidates.push(Number(mk));
+              }
+            }
+          };
+          collectFrom(mRes.mission_list);
+          if (mRes.activity_vo_map && typeof mRes.activity_vo_map === 'object') {
+            for (const ak of Object.keys(mRes.activity_vo_map)) {
+              if (ak === '201763' || ak === '201802') continue;
+              const avo = mRes.activity_vo_map[ak];
+              if (avo) collectFrom(avo.mission_list);
+            }
+          }
+
+          let claimedCnt = 0;
+          let claimedWater = 0;
+          for (const mType of candidates) {
+            if (state.riskTripped) break;
+            if (!Number.isFinite(mType)) continue;
+            await humanDelay(2000, 3500);
+            const cRes = await manorPost('/manor/mission/complete', {
+              mission_type: mType,
+              fun_id: 'wechat_app_home',
+              store_to_water_bag: false,
+            }, state);
+            if (checkRisk(cRes, state)) {
+              dailyParts.push('达标任务风控暂停');
+              break;
+            }
+            if (cRes.result) {
+              claimedCnt++;
+              claimedWater += Number(cRes.reward_amount || 0);
+              if (validWater(cRes.water_amount)) state.waterAmount = Number(cRes.water_amount);
+            }
+          }
+          if (claimedCnt > 0) {
+            dailyParts.push('达标任务 ' + claimedCnt + ' 项(+' + claimedWater + 'g)');
+          }
+        }
+      } catch (e) {
+        dailyParts.push('任务查询异常: ' + (e && e.message ? e.message : e));
       }
-    } catch (e) {
-      lines.push('⚠️ 偷水异常: ' + (e && e.message ? e.message : e));
+    }
+
+    lines.push('🎁 每日任务: ' + (dailyParts.length ? dailyParts.join(' / ') : '暂无可领'));
+
+    // 4) 闯关领水 (201802) - 浇水前先领已达标项
+    if (!state.riskTripped) {
+      await claim201802Ready(state, c201802Summary);
     }
   }
 
-  // 5) 自动浇水
-  if (waterTimes > 0) {
+  // 5) 自动浇水（真人间隔节奏 + 递增 last_stay_time）
+  if (waterTimes > 0 && !state.riskTripped) {
     let wateredCnt = 0;
     let waterErr = '';
     for (let i = 0; i < waterTimes; i++) {
       if (state.waterAmount - perCost < minWater) break;
+      if (i > 0) await humanDelay(2500, 4500);
       try {
         const wRes = await manorPost('/manor/water/cost', {
           screen_token: '',
           atw: i > 0,
           location_auth: false,
-          last_stay_time: 5,
+          last_stay_time: staySeconds(state),
           can_trigger_random_mission: false,
           product_scene: 0,
           minor: false,
@@ -440,12 +642,12 @@ async function runManorFlows(state, lines) {
         }, state);
         if (wRes.error_code || wRes.error_msg) {
           waterErr = String(wRes.error_msg || wRes.error_code);
+          checkRisk(wRes, state);
           break;
         }
         wateredCnt++;
         if (validWater(wRes.now_water_amount)) state.waterAmount = Number(wRes.now_water_amount);
         if (wRes.product) product = wRes.product;
-        await sleep(500);
       } catch (e) {
         waterErr = e && e.message ? e.message : String(e);
         break;
@@ -458,11 +660,118 @@ async function runManorFlows(state, lines) {
     } else {
       lines.push('ℹ️ 浇水: 剩余水滴 ' + state.waterAmount + 'g，保留阈值 ' + minWater + 'g');
     }
+
+    // 浇水后复检 201802（领取因本次浇水刚达标的节点奖励）
+    if (claimMissions && !state.riskTripped) {
+      await claim201802Ready(state, c201802Summary);
+    }
   }
 
-  // 6) 当前进度汇总与凭证完整性诊断
+  // 6) 201802 可选浏览任务（单轮最多 1 项且受时间预算约束）
+  if (claimMissions && doBrowse && !state.riskTripped && state.act201802) {
+    const subTasks = Array.isArray(state.act201802.sub_task_list) ? state.act201802.sub_task_list : [];
+    const browseTask = subTasks.find(
+      t => t && Number(t.gain_type) === 3 && Number(t.status) === 1 && Number(t.target_scan_second || 0) > 0 && Number(t.target_scan_second) <= 30
+    );
+    if (browseTask) {
+      const elapsed = Date.now() - state.startTs;
+      const withinBudget = Number(CONF.delayScale) === 0 || elapsed < CONF.browseTimeBudgetMs;
+      if (withinBudget) {
+        const targetSec = Number(browseTask.target_scan_second || 30);
+        await humanDelay(targetSec * 1000 + 1500, targetSec * 1000 + 3000);
+        try {
+          const bRes = await manorPost('/manor/common/water/gain', {
+            type: 201802,
+            params: { taskId: browseTask.task_id, isFinalReward: false },
+            page_sn: '11051',
+          }, state);
+          if (bRes.success) {
+            if (validWater(bRes.water_amount)) state.waterAmount = Number(bRes.water_amount);
+            const gained = (bRes.reward_list || []).reduce((acc, r) => acc + Number(r.reward_amount || 0), 0);
+            c201802Summary.browseDone = 1;
+            c201802Summary.browseWater = gained;
+            await claim201802Ready(state, c201802Summary);
+          } else if (checkRisk(bRes, state)) {
+            c201802Summary.err = String(bRes.error_msg || bRes.error_code);
+          }
+        } catch (e) {
+          c201802Summary.err = e && e.message ? e.message : String(e);
+        }
+      } else {
+        c201802Summary.browseDeferred = true;
+      }
+    }
+  }
+  if (claimMissions) {
+    const cParts = [];
+    if (c201802Summary.count > 0) {
+      cParts.push('达标领奖 ' + c201802Summary.count + ' 项 (+' + c201802Summary.water + 'g)');
+    }
+    if (c201802Summary.browseDone > 0) {
+      cParts.push('浏览任务 (+' + c201802Summary.browseWater + 'g)');
+    } else if (c201802Summary.browseDeferred) {
+      cParts.push('浏览任务留待下轮');
+    }
+    if (c201802Summary.err) {
+      cParts.push('受阻: ' + c201802Summary.err);
+    }
+    if (cParts.length > 0) {
+      lines.push('🏆 闯关领水: ' + cParts.join(' / '));
+    }
+  }
+
+  // 7) 好友偷水（低频最多 2 位，遇风控立即停止）
+  if (stealWater && !state.riskTripped) {
+    await humanDelay(2000, 3500);
+    try {
+      const fRes = await manorPost('/manor-query/friend/list/page', { page_num: 1 }, state);
+      if (fRes.error_code || fRes.error_msg) {
+        checkRisk(fRes, state);
+        lines.push('⚠️ 好友偷水: ' + (fRes.error_msg || fRes.error_code));
+      } else {
+        const targets = (fRes.friend_list || []).filter(
+          f => f && f.uid && f.steal_water_status && Number(f.steal_water_status.status) === 2
+        );
+        let stolenTotal = 0;
+        let stolenCnt = 0;
+        let stealRiskMsg = '';
+        for (const friend of targets.slice(0, CONF.maxStealFriends)) {
+          await humanDelay(2500, 4000);
+          const sRes = await manorPost('/manor/steal/water', {
+            friend_uid: friend.uid,
+            dog_status: 1,
+          }, state);
+          if (sRes.error_code || sRes.error_msg) {
+            if (checkRisk(sRes, state)) stealRiskMsg = String(sRes.error_msg || sRes.error_code);
+            break;
+          }
+          const gain = Number(sRes.steal_amount || sRes.real_steal_friend_water || 0);
+          if (gain > 0) {
+            stolenTotal += gain;
+            stolenCnt++;
+          }
+          if (sRes.water_amount !== undefined && validWater(sRes.water_amount)) state.waterAmount = Number(sRes.water_amount);
+          if (sRes.left_can_steal_count !== undefined && Number(sRes.left_can_steal_count) <= 0) break;
+        }
+        if (stolenCnt > 0) {
+          lines.push('🌊 好友偷水: ' + stolenCnt + ' 位 (+' + stolenTotal + 'g)');
+        } else if (stealRiskMsg) {
+          lines.push('⚠️ 好友偷水: 风控暂停 (' + stealRiskMsg + ')');
+        } else {
+          lines.push('🌊 好友偷水: 暂无可偷好友');
+        }
+      }
+    } catch (e) {
+      lines.push('⚠️ 偷水异常: ' + (e && e.message ? e.message : e));
+    }
+  }
+
+  // 8) 风控保护提示与当前进度汇总
+  if (state.riskTripped) {
+    lines.push('🛡️ 风控保护: 触发临时风控(10018)，已主动暂停后续敏感操作，等待下轮定时再试');
+  }
   const cookieKeyCount = Object.keys(parseCookieStr(state.cookie)).length;
-  if (lines.some(l => l.includes('用户状态异常')) && (cookieKeyCount < 3 || !state.antiToken)) {
+  if ((state.riskTripped || lines.some(l => l.includes('用户状态异常'))) && (cookieKeyCount < 3 || !state.antiToken)) {
     lines.push(
       '💡 提示: 当前仅保存了部分凭证(Cookie ' + cookieKeyCount + ' 项' +
       (state.antiToken ? '' : '，缺 anti-token') +
@@ -608,6 +917,7 @@ if ((typeof $request !== 'undefined' && $request) || (typeof $response !== 'unde
 // 供本地 Node 测试使用
 if (typeof module !== 'undefined') {
   module.exports = {
+    CONF,
     extractRawData,
     mergeCookies,
     extractCookieVal,

@@ -18,6 +18,7 @@ global.$notify = (title, sub, body) => {
 global.$done = () => {};
 
 const pdd = require('../pdd_manor.js');
+pdd.CONF.delayScale = 0;
 
 function testExtractRawDataWithBracesInStrings() {
   const html =
@@ -68,6 +69,7 @@ async function testCronMainFullFlow() {
   store.pdd_manor_min_water = '200';
   store.pdd_manor_steal_water = 'true';
   store.pdd_manor_claim_missions = 'true';
+  store.pdd_manor_do_browse = 'true';
 
   const nowSec = (() => {
     const d = new Date();
@@ -75,6 +77,7 @@ async function testCronMainFullFlow() {
   })();
 
   let waterCount = 0;
+  let browseDone = false;
   let doneCalled = false;
   global.$done = () => { doneCalled = true; };
 
@@ -89,13 +92,26 @@ async function testCronMainFullFlow() {
                 tubetoken: 'tube_ssr_1',
                 water_amount: 1000,
                 product: { level: 5, level_own_amount: 1600, level_amount: 2000 },
-                activity_vo_map: { 200263: { activity_id: 200263, status: 1 } },
+                activity_vo_map: {
+                  200263: { activity_id: 200263, status: 1 },
+                  201802: {
+                    activity_id: 201802,
+                    sub_task_list: [
+                      { task_id: 1, gain_type: 1, status: 2 },
+                      { task_id: 2, gain_type: 1, status: 1 },
+                      { task_id: 3, gain_type: 3, status: 9, target_scan_second: 30 },
+                    ],
+                  },
+                },
                 mission_list: {
                   37265: {
                     finished_count: 0,
                     max_count: 3,
                     periodList: [{ start: Math.max(0, nowSec - 60), end: nowSec + 60 }],
                   },
+                  36069: { finished_count: 0, max_count: 1, unified_status: 200 },
+                  37210: { finished_count: 0, max_count: 3, unified_status: 200, next_available_time: 0 },
+                  36155: { finished_count: 0, max_count: 3, unified_status: 200, next_available_time: 0 },
                 },
               },
             },
@@ -111,6 +127,22 @@ async function testCronMainFullFlow() {
       assert.strictEqual(headers['anti-token'], 'A'.repeat(120), 'anti-token missing');
       assert.ok(url.includes('pdduid=998877'), 'Missing pdduid query param on: ' + url);
 
+      if (url.includes('/manor/mission/complete/gain')) {
+        assert.ok(/[?&]ts=\d+/.test(url), 'Missing ts query param on complete/gain: ' + url);
+        if (parsedBody.mission_type === 37210) {
+          return {
+            headers: {},
+            body: JSON.stringify({ result: null, water_amount: 1045, reward_list: [{ reward_type: 3, reward_amount: 1 }] }),
+          };
+        }
+        if (parsedBody.mission_type === 36155) {
+          return {
+            headers: {},
+            body: JSON.stringify({ result: null, water_amount: 1055, reward_list: [{ reward_type: 1, reward_amount: 10 }] }),
+          };
+        }
+        throw new Error('Unexpected complete/gain mission_type: ' + parsedBody.mission_type);
+      }
       if (url.includes('/manor/mission/complete')) {
         assert.ok(/[?&]ts=\d+/.test(url), 'Missing ts query param on mission/complete: ' + url);
         if (parsedBody.mission_type === 37265) {
@@ -120,21 +152,100 @@ async function testCronMainFullFlow() {
             body: JSON.stringify({ result: true, reward_amount: 25, water_amount: 1025, tubetoken: 'tube_meal_2' }),
           };
         }
-        assert.strictEqual(parsedBody.mission_type, 38185);
+        if (parsedBody.mission_type === 36069) {
+          return { headers: {}, body: JSON.stringify({ result: true, water_amount: 1045 }) };
+        }
+        assert.strictEqual(parsedBody.mission_type, 39001);
         return {
           headers: {},
-          body: JSON.stringify({ result: true, reward_amount: 60, water_amount: 1105, tubetoken: 'tube_mission_4' }),
+          body: JSON.stringify({ result: true, reward_amount: 30, water_amount: 1185, tubetoken: 'tube_mission_4' }),
         };
       }
       if (url.includes('/manor/common/water/gain')) {
-        assert.strictEqual(parsedBody.tubetoken, 'tube_meal_2');
+        if (parsedBody.type === 200263) {
+          assert.strictEqual(parsedBody.tubetoken, 'tube_meal_2');
+          return {
+            headers: {},
+            body: JSON.stringify({
+              success: true,
+              reward_list: [{ reward_amount: 20 }],
+              water_amount: 1045,
+              tubetoken: 'tube_gain_3',
+            }),
+          };
+        }
+        if (parsedBody.type === 201802) {
+          const tid = parsedBody.params && parsedBody.params.taskId;
+          if (tid === 1) {
+            return {
+              headers: {},
+              body: JSON.stringify({
+                success: true,
+                reward_list: [{ reward_type: 1, reward_amount: 60 }],
+                water_amount: 1245,
+                activity_vo_map: {
+                  201802: {
+                    sub_task_list: [
+                      { task_id: 1, gain_type: 1, status: 3 },
+                      { task_id: 2, gain_type: 1, status: 1 },
+                      { task_id: 3, gain_type: 3, status: 9, target_scan_second: 30 },
+                    ],
+                  },
+                },
+              }),
+            };
+          }
+          if (tid === 2) {
+            return {
+              headers: {},
+              body: JSON.stringify({
+                success: true,
+                reward_list: [{ reward_type: 1, reward_amount: 70 }],
+                water_amount: 1015,
+                activity_vo_map: {
+                  201802: {
+                    sub_task_list: [
+                      { task_id: 1, gain_type: 1, status: 3 },
+                      { task_id: 2, gain_type: 1, status: 3 },
+                      { task_id: 3, gain_type: 3, status: 1, target_scan_second: 30 },
+                    ],
+                  },
+                },
+              }),
+            };
+          }
+          if (tid === 3) {
+            browseDone = true;
+            return {
+              headers: {},
+              body: JSON.stringify({
+                success: true,
+                reward_list: [{ reward_type: 1, reward_amount: 60 }],
+                water_amount: 1075,
+                activity_vo_map: {
+                  201802: {
+                    sub_task_list: [
+                      { task_id: 1, gain_type: 1, status: 3 },
+                      { task_id: 2, gain_type: 1, status: 3 },
+                      { task_id: 3, gain_type: 3, status: 3 },
+                    ],
+                  },
+                },
+              }),
+            };
+          }
+        }
+        throw new Error('Unexpected common/water/gain: ' + body);
+      }
+      if (url.includes('/manor/water/gain')) {
+        assert.strictEqual(parsedBody.activity_id, 201763);
+        assert.strictEqual(parsedBody.mission_type, 38185);
         return {
           headers: {},
           body: JSON.stringify({
-            success: true,
-            reward_list: [{ reward_amount: 20 }],
-            water_amount: 1045,
-            tubetoken: 'tube_gain_3',
+            water_amount: 1155,
+            reward_list: [{ reward_type: 4132, reward_amount: 100 }],
+            tubetoken: 'tube_tank_1',
           }),
         };
       }
@@ -142,12 +253,15 @@ async function testCronMainFullFlow() {
         return {
           headers: {},
           body: JSON.stringify({
-            water_amount: 1045,
+            water_amount: 1055,
+            mission_list: {
+              39001: { finished_count: 1, drawed_count: 0 },
+            },
             activity_vo_map: {
               201763: {
                 mission_list: {
-                  38185: { finished_count: 1, drawed_count: 0 },
-                  38187: { finished_count: 0, drawed_count: 0 },
+                  38185: { finished_count: 1, drawed_count: 0, unified_status: 300 },
+                  38187: { finished_count: 0, drawed_count: 0, unified_status: 200 },
                 },
               },
             },
@@ -171,23 +285,33 @@ async function testCronMainFullFlow() {
           headers: {},
           body: JSON.stringify({
             steal_amount: 15,
-            water_amount: 1120,
+            water_amount: 1090,
             left_can_steal_count: 0,
             tubetoken: 'tube_steal_5',
           }),
         };
       }
       if (url.includes('/manor/water/cost')) {
+        assert.ok(parsedBody.last_stay_time >= 5, 'last_stay_time must be >= 5');
         waterCount++;
-        const nextWater = 1120 - waterCount * 100;
-        return {
-          headers: {},
-          body: JSON.stringify({
-            now_water_amount: nextWater,
-            tubetoken: `tube_water_${waterCount}`,
-            product: { level: 5, level_own_amount: 1600 + waterCount * 100, level_amount: 2000 },
-          }),
+        const nextWater = 1245 - waterCount * 100;
+        const respObj = {
+          now_water_amount: nextWater,
+          tubetoken: `tube_water_${waterCount}`,
+          product: { level: 5, level_own_amount: 1600 + waterCount * 100, level_amount: 2000 },
         };
+        if (waterCount === 3) {
+          respObj.activity_vo_map = {
+            201802: {
+              sub_task_list: [
+                { task_id: 1, gain_type: 1, status: 3 },
+                { task_id: 2, gain_type: 1, status: 2 },
+                { task_id: 3, gain_type: 3, status: 9, target_scan_second: 30 },
+              ],
+            },
+          };
+        }
+        return { headers: {}, body: JSON.stringify(respObj) };
       }
       throw new Error('Unexpected URL: ' + url);
     },
@@ -196,16 +320,22 @@ async function testCronMainFullFlow() {
   await pdd.cronMain();
   assert.ok(doneCalled, '$done() not called');
   assert.strictEqual(waterCount, 3, 'Should water 3 times');
-  assert.strictEqual(store.pdd_manor_tubetoken, 'tube_water_3', 'tubetoken should rotate');
+  assert.ok(browseDone, 'Should claim 201802 browse task');
+  assert.strictEqual(store.pdd_manor_tubetoken, 'tube_steal_5', 'tubetoken should rotate through steal');
   assert.strictEqual(notifications.length, 1);
   const msg = notifications[0].body;
   assert.ok(msg.includes('三餐领水: +25g'), 'Missing meal water');
   assert.ok(msg.includes('气泡领水: +20g'), 'Missing bubble water gain');
-  assert.ok(msg.includes('达标任务: 领取 1 项 (+60g)'), 'Missing mission reward');
-  assert.ok(msg.includes('好友偷水: 1 位 (+15g)'), 'Missing steal water');
+  assert.ok(msg.includes('打卡成功'), 'Missing 36069 checkin');
+  assert.ok(msg.includes('免费化肥 +1'), 'Missing 37210 fertilizer');
+  assert.ok(msg.includes('免费水滴 +10g'), 'Missing 36155 free water');
+  assert.ok(msg.includes('储水罐 1 项(+100)'), 'Missing 201763 tank gain');
+  assert.ok(msg.includes('达标任务 1 项(+30g)'), 'Missing mission reward');
   assert.ok(msg.includes('浇水: 3 次 (共 300g)'), 'Missing watering');
-  assert.ok(msg.includes('结余水滴: 820g'), 'Missing final water balance');
-  console.log('[PASS] cronMain executes full SSR -> meal -> bucket -> missions -> steal -> water with tubetoken rotation');
+  assert.ok(msg.includes('闯关领水: 达标领奖 2 项 (+130g) / 浏览任务 (+60g)'), 'Missing 201802 summary');
+  assert.ok(msg.includes('好友偷水: 1 位 (+15g)'), 'Missing steal water');
+  assert.ok(msg.includes('结余水滴: 1090g'), 'Missing final water balance');
+  console.log('[PASS] cronMain executes full human-paced tasks (37265/200263/36069/37210/36155/201763/201802/water/steal)');
 }
 
 async function testRiskControlTransparency() {
@@ -346,17 +476,17 @@ async function testNullWaterAmountDoesNotZeroBalance() {
         assert.ok(/[?&]ts=\d+/.test(url), 'Missing ts');
         return {
           headers: {},
-          body: JSON.stringify({ result: false, water_amount: null, error_msg: '当前用户状态异常，请稍后重试' }),
+          body: JSON.stringify({ result: false, water_amount: null, error_msg: '不在领水时间段' }),
         };
       }
       if (url.includes('/manor/common/water/gain')) {
         return {
           headers: {},
-          body: JSON.stringify({ success: false, water_amount: null, error_msg: '当前用户状态异常，请稍后重试' }),
+          body: JSON.stringify({ success: false, water_amount: null, error_msg: '暂无可领气泡水' }),
         };
       }
       if (url.includes('/manor/mission/list')) {
-        return { headers: {}, body: JSON.stringify({ error_msg: '当前用户状态异常，请稍后重试' }) };
+        return { headers: {}, body: JSON.stringify({ mission_list: {} }) };
       }
       if (url.includes('/manor/water/cost')) {
         wateredCalls++;
@@ -381,12 +511,67 @@ async function testNullWaterAmountDoesNotZeroBalance() {
   assert.strictEqual(wateredCalls, 1, 'Watering should NOT be skipped when mealRes.water_amount is null');
   assert.strictEqual(notifications.length, 1);
   const body = notifications[0].body;
-  assert.ok(body.includes('⚠️ 三餐领水: 当前用户状态异常，请稍后重试'), 'Should surface meal error instead of +0g');
+  assert.ok(body.includes('⚠️ 三餐领水: 不在领水时间段'), 'Should surface meal error instead of +0g');
   assert.ok(!body.includes('🍚 三餐领水: +0g'), 'Must not falsely claim +0g on failure');
   assert.ok(body.includes('🚿 浇水: 1 次 (共 100g)'), 'Should execute watering using 7425g balance');
   assert.ok(body.includes('结余水滴: 7325g | 进度: Lv.5 (果重 0.70/3斤)'), 'Final balance/harvest weight should match');
+  console.log('[PASS] null water_amount does not zero balance and harvest weight formatting works');
+}
+
+async function testRiskCircuitBreakerStopsSubsequentRequests() {
+  for (const k of Object.keys(store)) delete store[k];
+  notifications.length = 0;
+
+  store.pdd_manor_cookie = 'PDDAccessToken=only_one_key';
+  store.pdd_manor_water_times = '2';
+  store.pdd_manor_steal_water = 'true';
+  store.pdd_manor_claim_missions = 'true';
+  store.pdd_manor_do_browse = 'true';
+
+  global.$task = {
+    fetch: async ({ url, body }) => {
+      if (url.includes('/garden_index_lz_0.html')) {
+        const raw = {
+          globalStore: {
+            playerInfo: {
+              user_manor_info: {
+                uid: 42730001,
+                tubetoken: 'tube_rc',
+                water_amount: 5000,
+                product: { level: 5, level_own_amount: 1900, level_amount: 2000 },
+                activity_vo_map: {
+                  201802: {
+                    sub_task_list: [{ task_id: 3, gain_type: 3, status: 1, target_scan_second: 30 }],
+                  },
+                },
+                mission_list: {
+                  36155: { finished_count: 0, max_count: 3, unified_status: 200, next_available_time: 0 },
+                },
+              },
+            },
+          },
+        };
+        return { headers: {}, body: `<script>window.rawData = ${JSON.stringify(raw)};</script>` };
+      }
+      if (url.includes('/manor/mission/complete/gain')) {
+        const parsed = JSON.parse(body || '{}');
+        assert.strictEqual(parsed.mission_type, 36155);
+        return {
+          headers: {},
+          body: JSON.stringify({ error_code: 10018, error_msg: '当前用户状态异常，请稍后重试' }),
+        };
+      }
+      throw new Error('Circuit breaker failed — subsequent URL called after 10018: ' + url);
+    },
+  };
+
+  await pdd.cronMain();
+  assert.strictEqual(notifications.length, 1);
+  const body = notifications[0].body;
+  assert.ok(body.includes('🛡️ 风控保护: 触发临时风控(10018)'), 'Should surface 10018 circuit breaker');
   assert.ok(body.includes('💡 提示: 当前仅保存了部分凭证'), 'Should emit partial credential diagnostic hint');
-  console.log('[PASS] null water_amount does not zero balance, harvest weight and hint work');
+  assert.ok(body.includes('结余水滴: 5000g'), 'Balance should remain intact');
+  console.log('[PASS] 10018 risk circuit breaker immediately halts subsequent water/browse/steal requests');
 }
 
 async function testSkip200263WhenInactive() {
@@ -466,6 +651,7 @@ function testHookUpgradesHydratedCookie() {
   await testRiskControlTransparency();
   await testHeaderOnlyCaptureAndFallback();
   await testNullWaterAmountDoesNotZeroBalance();
+  await testRiskCircuitBreakerStopsSubsequentRequests();
   await testSkip200263WhenInactive();
   testHookUpgradesHydratedCookie();
 })().catch((err) => {

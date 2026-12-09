@@ -88,13 +88,14 @@
       "desc": "基于微信小程序抓包逆向的自研果园脚本：三餐领水、滴水壶、达标任务、好友偷水、自动浇水。凭证由重写钩子自动捕获。",
       "icon": "https://raw.githubusercontent.com/58xinian/icon/master/jingxi.png",
       "repo": "https://github.com/xiaotaiye88/qx-jd-scripts",
-      "script": "https://raw.githubusercontent.com/xiaotaiye88/qx-jd-scripts/master/pdd_manor.js?v=v20261209d",
+      "script": "https://raw.githubusercontent.com/xiaotaiye88/qx-jd-scripts/master/pdd_manor.js?v=v20261209e",
       "keys": [
         "pdd_manor_water_times",
         "pdd_manor_water_amount",
         "pdd_manor_min_water",
         "pdd_manor_steal_water",
         "pdd_manor_claim_missions",
+        "pdd_manor_do_browse",
         "pdd_manor_cookie"
       ],
       "settings": [
@@ -130,6 +131,13 @@
           "id": "pdd_manor_claim_missions",
           "name": "自动三餐领水/滴水壶/达标任务",
           "desc": "是否自动领取三餐定时水滴、滴水壶及已达标果园任务奖励（默认开启）。",
+          "type": "boolean",
+          "val": true
+        },
+        {
+          "id": "pdd_manor_do_browse",
+          "name": "自动执行30秒浏览领水任务",
+          "desc": "遇到闯关活动(201802)的30秒逛商品任务时模拟停留并领水，单轮最多1项以防超时（默认开启）。",
           "type": "boolean",
           "val": true
         },
